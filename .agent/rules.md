@@ -1,4 +1,4 @@
-# Job Radar 开发约定
+# Career Watchdog 开发约定
 
 - Python 3.12，UTF-8，四空格。遵循 PEP 8，以 Ruff 为准。公共接口标注类型，模块按业务责任拆分。Web 层校验输入并调用服务，领域逻辑不读环境变量。网络调用放在事务外。
 - 新站点使用来源适配器。模型仅提供受约束的结构化数据。禁止执行模型返回的任意脚本。网站、投递通道和存储应能独立替换。
@@ -8,3 +8,10 @@
 - `docs/` 只放本地参考资料，不纳入版本控制。运行、打包、测试均不得依赖其中的文件。
 - 统一在 `requirements.txt` 维护依赖。激活虚拟环境后执行 `python -m pip install -r requirements.txt`、`python -m pre_commit install` 和 `python -m pre_commit run --all-files`。
 - 提交前用 `git diff --cached --stat` 核对文件范围。由 `.agent/harness.py` 检查暂存区中的文件路径和项目用语。
+
+## 修改流程
+
+1. 先确定入口、业务模块、存储和外部边界。修复问题先写能复现的用例。实现新功能时列出主流程和异常场景。
+2. `web.py` 处理 HTTP 输入和响应，`service.py` 编排任务，`storage.py` 管理数据库。匹配和标准化逻辑可脱离浏览器验证。来源、微信、模型各自封装，禁止相互调用。
+3. 修改适配器时遵守 [.agent/commands/verify.md](commands/verify.md) 的样本验证流程。修改数据库结构时为原有数据提供迁移与恢复测试。
+4. 每轮改动后在项目虚拟环境执行 `python .agent/harness.py --worktree`、`python -m pre_commit run --all-files`。自动修复后再跑检查。报告验证范围和未联调的外部服务。

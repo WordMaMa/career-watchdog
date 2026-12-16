@@ -1,0 +1,19 @@
+services:
+  career-watchdog:
+    build: .
+    user: "${CAREER_WATCHDOG_UID:-1000}:${CAREER_WATCHDOG_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    shm_size: 512mb
+    ports:
+      - "127.0.0.1:${CAREER_WATCHDOG_PORT:-8765}:8765"
+    environment:
+      HOME: /tmp
+      CAREER_WATCHDOG_API_KEY: "${CAREER_WATCHDOG_API_KEY:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+      - ./logs:/app/logs
+      - ./adapters/generated:/app/adapters/generated

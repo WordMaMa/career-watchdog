@@ -1,1 +1,0 @@
-"""Job Radar local service."""

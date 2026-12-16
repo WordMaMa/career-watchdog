@@ -1,0 +1,11 @@
+**
+!main.py
+!requirements.txt
+!career_watchdog/
+!career_watchdog/**
+!config/
+!config/default.example.json
+**/__pycache__/
+**/*.pyc
+config/local.json
+.env
