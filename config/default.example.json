@@ -1,0 +1,15 @@
+{
+  "interval_minutes": 60,
+  "site_budget_minutes": 50,
+  "solo_min_score": 80,
+  "digest_min_score": 0,
+  "digest_max_jobs": 5,
+  "text_budget_chars": 1200,
+  "model": {
+    "enabled": false,
+    "base_url": "http://127.0.0.1:11434/v1",
+    "name": "",
+    "timeout_seconds": 45,
+    "remote_purposes": []
+  }
+}

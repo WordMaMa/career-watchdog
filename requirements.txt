@@ -1,0 +1,21 @@
+fastapi>=0.115.12,<1
+uvicorn>=0.34,<1
+pydantic>=2.11,<3
+python-dotenv>=1.1,<2
+httpx>=0.28,<1
+jsonschema[format-nongpl]>=4.23,<5
+playwright==1.58.0
+pypdf>=6,<8
+pypdfium2>=4.30,<6
+python-docx>=1.1.2,<2
+Pillow>=11.2,<13
+qrcode[pil]>=8,<9
+requests>=2.32.4,<3
+filelock>=3.18,<4
+beautifulsoup4>=4.13,<5
+tzdata>=2025.2
+
+# Engineering checks
+pytest>=8.3,<10
+ruff>=0.11,<1
+pre-commit>=4.2,<5

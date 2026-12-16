@@ -1,0 +1,27 @@
+repos:
+  - repo: local
+    hooks:
+      - id: check-layout
+        name: Check tracked files and naming
+        entry: python .agent/harness.py
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: lint
+        name: Ruff lint
+        entry: python -m ruff check
+        language: system
+        types: [python]
+        exclude: ^docs/
+      - id: format
+        name: Ruff format
+        entry: python -m ruff format --check
+        language: system
+        types: [python]
+        exclude: ^docs/
+      - id: test
+        name: Offline unit tests
+        entry: python -m pytest
+        language: system
+        pass_filenames: false
+        always_run: true
