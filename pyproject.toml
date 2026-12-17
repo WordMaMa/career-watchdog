@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "career-watchdog"
 version = "0.2.0"
-description = "Local job monitoring and matching dashboard"
+description = "Local job discovery and notification dashboard"
 readme = "README.md"
 requires-python = ">=3.12"
 dynamic = ["dependencies"]

@@ -1,5 +1,5 @@
 "use strict";
-const modelPurposes = {profile:"画像助手", adapter:"来源助手", analysis:"岗位分析"};
+const modelPurposes = {discovery:"岗位探索", adapter:"来源助手"};
 
 function modelNames(purpose) {
   return state.settings.models.filter(m => m.enabled && m.purposes.includes(purpose));
@@ -32,7 +32,7 @@ function modelPanel() {
 }
 function editModel(id) {
   const fresh = id === "";
-  const model = fresh ? {name:"", base_url:"",api_key_env:"", enabled:true,timeout_seconds:45,purposes:["profile"]} : state.settings.models[Number(id)];
+  const model = fresh ? {name:"", base_url:"",api_key_env:"", enabled:true,timeout_seconds:45,purposes:["discovery"]} : state.settings.models[Number(id)];
   modal(fresh ? "添加模型" : "编辑模型", `<div class="stack">
     ${field("modelName","模型名称",model.name,"text","接口使用的模型 ID")}
     ${field("base","接口地址",model.base_url,"url","https://example.org/v1")}

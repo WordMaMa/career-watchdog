@@ -44,6 +44,7 @@ class Listing(Input):
     display_id: str = ""
     responsibilities: str = ""
     requirements: str = ""
+    published_at: str | None = None
     updated_at: str | None = None
 
 
@@ -147,6 +148,8 @@ def normalize(site: dict, item: Listing, external_id: str, unavailable: bool = F
         province = next((k for k, v in PROVINCES.items() if city.rstrip("市") in v.split()), None)
         locations.append(dict(raw=city, city=city, province=province))
     exp = experience([item.experience, item.requirements])
+    if not exp["raw"] and item.experience:
+        exp["raw"] = [item.experience]
     key = site["site_key"]
     industry = "互联网" if site.get("builtin") else None
     evidence = [
@@ -186,7 +189,7 @@ def normalize(site: dict, item: Listing, external_id: str, unavailable: bool = F
         detail_state=state,
         responsibilities=item.responsibilities or None,
         requirements=item.requirements or None,
-        published_at=None,
+        published_at=item.published_at,
         updated_at=item.updated_at,
         evidence=evidence,
     )

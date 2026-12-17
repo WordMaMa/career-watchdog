@@ -77,7 +77,8 @@ def validate(name: str, text: str) -> None:
             raise SystemExit(f"测试文件名应符合 test_*.py {name}")
         if name in {
             "career_watchdog/normalize.py",
-            "career_watchdog/matching.py",
+            "career_watchdog/selection.py",
+            "career_watchdog/ai.py",
             "career_watchdog/channel.py",
             "career_watchdog/sources.py",
         }:

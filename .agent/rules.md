@@ -14,6 +14,6 @@
 ## 修改流程
 
 1. 先确定入口、业务模块、存储和外部边界。修复问题先写能复现的用例。实现新功能时列出主流程和异常场景。
-2. `web.py` 处理 HTTP 输入和响应，`service.py` 编排任务，`storage.py` 管理数据库。匹配和标准化逻辑可脱离浏览器验证。来源、微信、模型各自封装，禁止相互调用。
+2. `web.py` 处理 HTTP 输入和响应，`service.py` 编排任务，`storage.py` 管理数据库。宣言聚合和标准化逻辑可脱离浏览器验证。来源、微信、模型各自封装，禁止相互调用。
 3. 修改适配器时遵守 [.agent/commands/verify.md](commands/verify.md) 的样本验证流程。修改数据库结构时为原有数据提供迁移与恢复测试。
 4. 每轮改动后在项目虚拟环境执行 `python .agent/harness.py --worktree`、`python -m pre_commit run --all-files`。自动修复后再跑检查。报告验证范围和未联调的外部服务。

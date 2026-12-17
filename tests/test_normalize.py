@@ -1,8 +1,6 @@
 import pytest
 
-from career_watchdog.matching import Profile, evaluate
 from career_watchdog.normalize import Listing, experience, normalize, salary
-from career_watchdog.settings import Settings
 from career_watchdog.sources import BUILTINS, detail_url, public_url
 
 
@@ -39,38 +37,12 @@ def sample(**kw):
     return normalize(source, Listing(**(fields | kw)), "000123456789012345678")
 
 
-def test_six_dimensions():
-    profile = Profile(
-        name="甲",
-        roles=["后端开发"],
-        organizations=["腾讯/WXG"],
-        locations=["深圳", "广州"],
-        industries=["互联网"],
-        max_required_months=24,
-        min_monthly_cny=20000,
-    )
-    raw = sample()
+def test_normalization():
+    raw = sample(published_at="2026-01-01")
     assert "track_id" not in raw["canonical_url"]
     assert raw["external_id"].startswith("000")
-    result = evaluate(raw, profile, Settings())
-    assert (result["score"], result["tier"]) == (90, "solo")
-    assert evaluate(sample(salary="税前 20-30K/月·14薪"), profile, Settings())["score"] == 100
-    conflict = sample(requirements="5 年以上工作经验")
-    assert conflict["experience"]["state"] == "conflict"
-    assert evaluate(conflict, profile, Settings(solo_min_score=60))["tier"] == "digest"
-
-
-def test_unknown_and_hard_conditions():
-    p = Profile(name="甲", locations=["广州"], required_dimensions=["location"])
-    assert evaluate(sample(location="杭州"), p, Settings())["tier"] == "excluded"
-    assert evaluate(sample(location=""), p, Settings())["tier"] == "digest"
-    p.strict_unknown = True
-    assert evaluate(sample(location=""), p, Settings())["tier"] == "excluded"
-    assert evaluate(sample(), None, Settings())["score"] is None
-    p = Profile(name="技能", skill_targets=["Python", "SQL"])
-    assert evaluate(sample(), p, Settings())["score"] == 50
-    p.exclude_keywords = ["开发"]
-    assert evaluate(sample(), p, Settings())["tier"] == "excluded"
+    assert raw["published_at"] == "2026-01-01"
+    assert sample(requirements="5 年以上工作经验")["experience"]["state"] == "conflict"
 
 
 def test_ranges_and_identifiers():
@@ -80,8 +52,6 @@ def test_ranges_and_identifiers():
     assert experience(["", "3-5 年以上经验"])["max_months"] == 60
     with pytest.raises(ValueError):
         salary("税前30-10K/月")
-    with pytest.raises(ValueError):
-        Settings(digest_min_score=90, solo_min_score=40)
     assert (
         BUILTINS["bytedance"][3].identity(
             "https://jobs.bytedance.com/experienced/position/000123/detail"

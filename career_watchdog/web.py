@@ -12,50 +12,28 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError
-from starlette.concurrency import run_in_threadpool
 
 from . import ai
 from .auth import COOKIE, LIFETIME, Auth, Credentials
-from .matching import Profile, display_match, evaluate
-from .materials import LIMIT, preview
 from .service import Service, error_message
-from .settings import ROOT, Input, ModelList, Settings
+from .settings import ROOT, Input, ModelList, Profile, Settings
 from .sources import Rules
 from .storage import new_id, now
 
 STATIC = Path(__file__).parent / "static"
 
 
-class ProfileRef(Input):
+class Activation(Input):
+    ids: list[str] = Field(min_length=1)
+    active: bool = Field(default=True, strict=True)
+
+
+class EditProfile(Input):
     id: str | None = None
     version: int | None = None
-
-
-class Activation(ProfileRef):
-    active: bool = True
-
-
-class EditProfile(ProfileRef):
     profile: Profile
-    activate: bool = False
-    draft: bool = False
-
-
-class Message(Input):
-    role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=2000)
-
-
-class Turn(Input):
-    current: Profile | None = None
-    history: list[Message] = Field(default_factory=list, max_length=12)
-    text: str = Field(min_length=1, max_length=45000)
-    target: str
-
-
-class Consent(Input):
-    target: str
-    allowed: bool = Field(strict=True)
+    activate: bool = Field(default=False, strict=True)
+    accounts: list[str] | None = None
 
 
 class SiteChange(Input):
@@ -135,8 +113,8 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
                 )
             if not valid:
                 return JSONResponse({"detail": "请刷新页面后再操作"}, 403)
-        if int(request.headers.get("content-length", "0")) > LIMIT:
-            return JSONResponse({"detail": "文件不能超过 10 MB"}, 413)
+        if int(request.headers.get("content-length", "0")) > 1024 * 1024:
+            return JSONResponse({"detail": "请求内容过大"}, 413)
         result = await call_next(request)
         result.headers["Cache-Control"] = "no-store"
         result.headers["Referrer-Policy"] = "no-referrer"
@@ -224,38 +202,13 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
     def test_model(index: int | None = None) -> dict:
         return service.probe(index)
 
-    @app.put("/api/profiles/consent")
-    def consent(data: Consent) -> dict:
-        return service.authorize(data.target, data.allowed)
-
-    @app.post("/api/materials/preview")
-    async def material(request: Request, ext: str, target: str = ""):
-        service.profile_models(target)
-        data = bytearray()
-        async for chunk in request.stream():
-            if len(data) + len(chunk) > LIMIT:
-                raise ValueError("文件不能超过 10 MB")
-            data.extend(chunk)
-        text = await run_in_threadpool(preview, root, bytes(data), ext)
-        return {"text": text}
-
-    @app.post("/api/profiles/draft")
-    def generate(turn: Turn):
-        return ai.draft(
-            service.profile_models(turn.target),
-            turn.text,
-            True,
-            turn.current,
-            [m.model_dump() for m in turn.history],
-        )
-
     @app.post("/api/profiles")
     def save(edit: EditProfile):
-        return store.save_profile(edit.profile, edit.id, edit.version, edit.activate, edit.draft)
+        return store.save_profile(edit.profile, edit.id, edit.version, edit.activate, edit.accounts)
 
     @app.post("/api/profiles/activate")
     def activate(ref: Activation):
-        store.activate(ref.id, ref.version, ref.active)
+        store.activate(ref.ids, ref.active)
         return {"ok": True}
 
     @app.delete("/api/profiles/{pid}")
@@ -296,17 +249,14 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
     def scoped_jobs(
         scope: int,
         search: str = "",
-        minimum: int = 0,
-        profile: str | None = None,
-        version: int | None = None,
+        profile: str = "",
         offset: int = 0,
+        limit: int = 20,
         blocked: bool = False,
     ) -> dict:
-        if not 0 <= minimum <= 100 or offset < 0:
-            raise ValueError("请检查最低分和分页参数")
-        return store.ranked(
-            scope, service.settings, search[:100], minimum, profile, version, offset, blocked
-        )
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("请检查每页数量和页码")
+        return store.scoped_jobs(scope, search[:100], profile, offset, limit, blocked)
 
     @app.post("/api/scopes/{scope}/verify", status_code=202)
     def verify(scope: int):
@@ -351,18 +301,11 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
     def jobs(
         search: str = "",
         site: str = "",
-        minimum: int = 0,
         offset: int = 0,
         blocked: bool = False,
         recent: bool = False,
     ):
-        if recent:
-            targets = store.targets()
-            rows = store.jobs(limit=4)
-            for row in rows:
-                row["result"] = display_match(row, targets, service.settings)
-            return rows
-        return store.jobs(search[:100], site, 40, max(0, offset), blocked, minimum)
+        return store.jobs(search[:100], site, 4 if recent else 40, max(0, offset), blocked)
 
     @app.get("/api/jobs/{jid}")
     def job(jid: int):
@@ -371,18 +314,11 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
             raise ValueError("找不到岗位")
         return rows[0]
 
-    @app.post("/api/jobs/{jid}/preview-match")
-    def trial(jid: int, ref: ProfileRef):
-        row = job(jid)
-        if row["blocked"]:
-            raise ValueError("来源已屏蔽")
-        return evaluate(row["payload"], store.profile(ref.id, ref.version), service.settings)
-
     @app.get("/api/messages")
     def messages():
         return store.read(
             """SELECT m.id,m.created,m.body,m.status,m.attempts,m.accepted,m.account_id,
-            coalesce(a.label,'已移除账号') AS account_label, coalesce(a.enabled,0) AS enabled
+            coalesce(a.label,'已移除账号') AS account_label, EXISTS(SELECT 1 FROM eligible_messages e WHERE e.id=m.id) AS enabled
             FROM messages m LEFT JOIN wechat_accounts a ON a.id=m.account_id
             WHERE m.status!='cancelled' ORDER BY m.id DESC LIMIT 100"""
         )
@@ -392,11 +328,7 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
         with store.open(True) as db:
             if not db.execute(
                 """SELECT 1 FROM messages WHERE id=? AND body!='' AND status IN ('unknown','review')
-                AND (?='received' OR (
-                    EXISTS(SELECT 1 FROM wechat_accounts a WHERE a.id=messages.account_id AND a.enabled)
-                    AND NOT EXISTS(SELECT 1 FROM message_items i JOIN jobs j ON j.id=i.job_id JOIN sites s USING(site_key)
-                    WHERE i.message_id=messages.id AND (s.blocked OR j.stage='suppressed'))
-                ))""",
+                AND (?='received' OR id IN (SELECT id FROM eligible_messages))""",
                 (mid, action),
             ).fetchone():
                 raise ValueError("消息已处理或不可重发")
@@ -455,6 +387,12 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
     @app.post("/api/wechat/accounts/{account_id}/test")
     def send_test(account_id: str) -> dict:
         channel = service.channel.get(account_id)
+        if not store.read(
+            """SELECT 1 FROM wechat_accounts a JOIN profiles p ON a.profile_id=p.id
+            WHERE a.id=? AND p.active""",
+            (account_id,),
+        ):
+            raise ValueError("请先将账号绑定至生效画像")
         if not channel.enabled or not channel.ready:
             raise ValueError("请先确认接收人、建立会话并开启推送")
         state, _ = channel.send("求职雷达 · 这是一条本人主动触发的测试通知。", new_id())

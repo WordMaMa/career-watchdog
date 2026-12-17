@@ -5,18 +5,27 @@ import os
 import re
 
 import httpx
+from pydantic import Field, ValidationError
 
-from .matching import Profile
-from .settings import ModelConfig, Purpose
+from .settings import Input, ModelConfig, Purpose
 
 Models = ModelConfig | list[ModelConfig]
-PROFILE_FIELDS = set(Profile.model_fields) - {
-    "weights",
-    "required_dimensions",
-    "strict_unknown",
-    "role_aliases",
-}
-ANALYSIS_FIELDS = ("summary", "reasons", "highlights", "uncertainties")
+
+
+class Association(Input):
+    """模型只可指定本页和本轮宣言集合中的序号。"""
+
+    job: int = Field(strict=True, ge=1)
+    profile: int = Field(strict=True, ge=1)
+    relevance: int = Field(strict=True, ge=0, le=100)
+
+
+class Decision(Input):
+    """允许模型选择本页岗位并决定是否继续翻页。"""
+
+    links: list[Association]
+    more: bool = Field(strict=True)
+
 
 PRIVATE_RE = re.compile(
     r"(?<!\d)(?:\+?86[- ]?)?1[3-9](?:[- ]?\d){9}(?!\d)|(?<!\d)\d{17}[\dXx]|\b[\w.+-]+@[\w.-]+\.\w+|https?://\S+|(?:姓名|详细地址|住址|微信号)\s*[:：]\s*[^\n，,；;]+"
@@ -35,38 +44,33 @@ def candidates(config: Models, purpose: Purpose | None = None) -> list[ModelConf
     ]
 
 
-def ask(
-    config: Models, purpose: Purpose, instruction: str, payload: dict, confirmed: bool = False
-) -> dict:
-    """对同一份已授权数据按优先级逐个尝试，每个模型至多请求一次。"""
+def ask(config: Models, purpose: Purpose, instruction: str, payload: dict) -> dict:
+    """按顺序尝试可用接口，响应越界或格式错误时换用下一项。"""
     models = candidates(config, purpose)
     if not models:
-        raise ValueError("请启用支持该用途的模型")
-    if purpose == "profile" and not confirmed:
-        raise ValueError("请先勾选画像助手授权")
+        raise ValueError("请先启用支持该用途的模型")
     last_error = ""
     for model in models:
         try:
             result = _complete(model, instruction, payload)
-            if purpose == "profile":
-                if not isinstance(result.get("profile"), dict):
-                    raise ValueError("模型返回的画像格式无效")
-                updates = {
-                    k: v
-                    for k, v in result["profile"].items()
-                    if k in PROFILE_FIELDS and v not in (None, "", [])
-                }
-                try:
-                    Profile.model_validate({"name": "求职意向", **updates})
-                except ValueError:
-                    raise ValueError("模型返回的画像字段无效") from None
-            if purpose == "adapter" and not (result.get("cards") and result.get("title")):
+            if purpose == "discovery":
+                decision = Decision.model_validate(result)
+                pairs = set()
+                for link in decision.links:
+                    pair = (link.job, link.profile)
+                    if (
+                        link.job > len(payload["jobs"])
+                        or link.profile > len(payload["statements"])
+                        or pair in pairs
+                    ):
+                        raise ValueError("模型返回了越界或重复的岗位关联")
+                    pairs.add(pair)
+                return decision.model_dump()
+            if not (result.get("cards") and result.get("title")):
                 raise ValueError("模型返回的来源规则无效")
-            if purpose == "analysis" and not all(
-                isinstance(result.get(k), str) for k in ANALYSIS_FIELDS
-            ):
-                raise ValueError("模型返回的分析格式无效")
             return result
+        except ValidationError:
+            last_error = "模型返回的岗位关联格式无效"
         except ValueError as exc:
             last_error = str(exc)
     raise ValueError(
@@ -136,74 +140,3 @@ def _complete(config: ModelConfig, instruction: str, payload: dict) -> dict:
     ):
         pass
     raise ValueError("模型连接失败或返回格式无效，请检查地址、模型和授权")
-
-
-def draft(
-    config: Models,
-    text: str,
-    confirmed: bool,
-    current: Profile | None = None,
-    history: list[dict] | None = None,
-) -> dict:
-    """在本轮回答和近期上下文中提取增量，保留手动配置的评分策略。"""
-    fields = Profile.model_json_schema()["properties"]
-    allowed = PROFILE_FIELDS
-    existing = current.model_dump(include=allowed, exclude_none=True) if current else {}
-    if existing.get("name") == "求职意向":
-        existing.pop("name")
-    payload = {"current": existing, "history": history or [], "text": text}
-    for value in (
-        text,
-        json.dumps(existing, ensure_ascii=False),
-        json.dumps(history, ensure_ascii=False),
-    ):
-        if not text.strip() or redact(value) != value:
-            raise ValueError("请先复核并移除对话或画像中仍可识别的个人信息")
-    answer = ask(
-        config,
-        "profile",
-        "你是中文求职画像助手。current 是当前表单，history 是近期对话，text 是本轮用户回答。"
-        "仅返回 JSON 对象，profile 仅含本轮明确补充或修改的字段，question 是一句必要的追问。"
-        "不要重复询问已有信息，信息充分时 question 留空。不要把助手的提问当成用户事实。"
-        "列表字段需合并保留既有意向，只有用户明确纠正时才替换。无名称时用意向概括生成 name，禁止使用姓名。"
-        "已有技能和目标技能、实际经历和求职意向分开。locations 只放目标城市，经验按月，薪资按元。"
-        "max_required_months 必须有明确意向。evidence 写简短依据。允许的字段为"
-        + json.dumps({key: v for key, v in fields.items() if key in allowed}, ensure_ascii=False),
-        payload,
-        confirmed,
-    )
-    data = answer.get("profile")
-    if not isinstance(data, dict):
-        raise ValueError("画像格式无效")
-    changes = {
-        k: v for k, v in data.items() if k in allowed and v is not None and v != "" and v != []
-    }
-    merged = {"name": "求职意向", **existing, **changes}
-    profile = Profile.model_validate(merged)
-    question = redact(str(answer.get("question") or ""))[:160]
-    if not existing.get("name"):
-        changes["name"] = profile.name
-    return {"profile": profile.model_dump(include=set(changes)), "question": question}
-
-
-def analyze(config: Models, job: dict, result: dict) -> str:
-    if result["tier"] != "solo" or not candidates(config, "analysis"):
-        return ""
-    details = {k: job[k] for k in ("title", "requirements", "responsibilities")}
-    try:
-        out = ask(
-            config,
-            "analysis",
-            "依据岗位原文和匹配明细，输出 summary、reasons、highlights、uncertainties 四个简短字符串，不预测薪资和录用概率。",
-            {"job": details, "matches": result["rows"]},
-        )
-        keys = ANALYSIS_FIELDS
-        if set(out) == set(keys) and all(isinstance(v, str) for v in out.values()):
-            text = "\n".join(out[k][:80] for k in keys)
-            if not re.search(r"https?://", text) and all(
-                x in str(details) for x in re.findall(r"\d+", text)
-            ):
-                return text
-    except ValueError:
-        pass
-    return ""

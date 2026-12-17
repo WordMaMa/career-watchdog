@@ -20,6 +20,7 @@ const paths = {
   sync: "M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6M4 14a8 8 0 0 0 14 4l3-3m0 6v-6h-6",
   badge: "M12 2l3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1Z",
   bell: "M5 10a7 7 0 1 1 14 0v5l2 3H3l2-3zM10 21h4",
+  down: "M6 9l6 6 6-6",
   arrow: "M5 12h14m-6-6 6 6-6 6",
   plus: "M12 5v14M5 12h14",
   open: "M14 4h6v6M20 4 9 15M10 5H4v15h15v-6",
@@ -48,16 +49,12 @@ const statusNames = {
   failed: "失败",
   verified: "验证通过",
   baseline: "首次清点",
-  excluded: "已排除",
   queued: "已排队",
   skipped: "未启用微信推送",
   mixed: "各账号状态不同",
   cancelled: "已终止",
   suppressed: "已取消",
-  needs_match: "等待匹配",
   ready: "待排版",
-  solo: "高匹配",
-  digest: "汇总",
 };
 const status = (s) => e(statusNames[s] || s);
 const dt = (t) =>
@@ -90,9 +87,8 @@ let state,
   editing,
   rows = [],
   timer,
-  jobFocus,
-  filters = { search: "", source: "", minimum: 0, profile: "", blocked: false };
-const expanded = new Set(), offsets = new Map(), shownJobs = new Map();
+  filters = { search: "", source: "", profile: "", blocked: false };
+const expanded = new Set(), offsets = new Map(), pageSizes = new Map();
 function toast(message) {
   const el = $("#toast");
   if ($("#modal").open) $("#modal").append(el);
@@ -111,7 +107,6 @@ function modal(title, body) {
 function closeModal() {
   $("#modal").close();
   $("#form").replaceChildren();
-  $("#modal").classList.remove("wide");
   editing = null;
 }
 $("#modal").addEventListener("cancel", (event) => {
@@ -123,8 +118,7 @@ async function api(path, method = "GET", body) {
     method,
     headers: { "X-Career-Watchdog-Token": state?.token || "" },
   };
-  if (body instanceof File) options.body = body;
-  else if (body !== undefined) {
+  if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
@@ -185,12 +179,12 @@ function home() {
     ["近 24 小时新增", state.stats.recent, "sync", "sources"],
     ["待处理通知", state.stats.pending, "bell", "settings"],
   ];
-  const heading = active.length ? active.map(p=>p.body.name).join(" · ") : "从一份求职画像开始";
-  const info = active.length ? [...new Set(active.flatMap(p=>[...p.body.roles, ...p.body.locations]))].filter(term=>!active.some(p=>p.body.name===term)).join(" · ")
-    : "上传简历，或聊聊你想找的工作。";
+  const heading = active.length ? active.map(p=>p.body.name).join(" · ")
+    : state.profiles.length ? "暂无生效画像" : "从一份求职画像开始";
+  const info = active.length || state.profiles.length ? "" : "写下你想找的工作。";
   return `<div class="dashboard">
     <div class="hero">${art}<div><h2>${e(heading)}</h2>${info ? `<p>${e(info)}</p>` : ""}
-      ${active.length ? button("go","查看岗位","sources","","arrow") : button("newProfile","新建画像","","","plus")}</div></div>
+      ${active.length ? button("go","查看岗位","sources","","arrow") : state.profiles.length ? button("go","管理画像","profiles","","arrow") : button("newProfile","新建画像","","","plus")}</div></div>
     <div class="metrics">${metrics.map(([label,value,ic,dest])=>`<a class="metric" href="#${dest}"><i>${icon(ic)}</i><p>${label}</p><strong>${value}</strong></a>`).join("")}</div>
     <div class="cols overview-grid">
       <section class="card"><div class="spread"><h2>最新岗位</h2>${button("go","查看全部","sources","link","arrow")}</div>
@@ -204,17 +198,61 @@ function home() {
 }
 function profiles() {
   if (!state.profiles.length)
-    return `<section class="card profile-empty">${empty("还没有画像","新建画像，填写意向或上传简历。","profiles")}</section>`;
-  return `<div class="profile-grid">${state.profiles.map((p,i) => {
-    const tags = [...new Set([...p.body.roles,...p.body.locations,...p.body.skill_targets])];
+    return `<section class="card profile-empty">${empty("还没有画像","新建画像，写下你的求职宣言。","profiles")}</section>`;
+  return `<div class="profile-batch row">
+    ${checkbox("allProfiles","全选")}
+    ${button("activateSelected","批量生效","","link")}
+    ${button("pauseSelected","批量停用","","link")}
+    <small>全部宣言用于搜索，仅向生效画像推送。</small>
+  </div><div class="profile-grid">${state.profiles.map((p,i) => {
+    const accounts = state.channel.accounts.filter(a=>p.accounts.includes(a.id));
     return `<section class="card profile-card">
-      <div class="spread"><h2>${e(p.body.name)}</h2>
-        ${p.state==="draft" ? badge("草稿") : `<button class="push-toggle" data-act="${p.active?"disableProfile":"activate"}" data-id="${i}" role="switch" aria-checked="${Boolean(p.active)}">${p.active?"生效中":"已停用"}<i></i></button>`}
+      <div class="spread">
+        <label class="check profile-name"><input type="checkbox" name="selectedProfile" value="${e(p.id)}">${e(p.body.name)}</label>
+        ${p.body.statement ? `<button class="push-toggle" data-act="${p.active?"disableProfile":"activate"}" data-id="${i}" role="switch" aria-checked="${Boolean(p.active)}">${p.active?"生效中":"已停用"}<i></i></button>` : badge("待完善","warn")}
       </div>
-      <div class="tags block">${tags.slice(0,6).map(x=>badge(x)).join("")}${tags.length>6 ? badge("+"+(tags.length-6)) : ""}</div>
-      <div class="spread"><small>${dt(p.created)}</small><div class="row">${button("edit","编辑",i,"link")}${button("clone","复制",i,"link")}${button("erase","删除",i,"plain danger")}</div></div>
+      <p class="statement">${e(p.body.statement || "编辑画像，补充求职宣言。")}</p>
+      <div class="row receivers">${accounts.map(a=>badge(a.label+(a.enabled?"":" · 推送已关"),a.enabled&&p.active?"good":"")).join("") || "<small>未绑定微信</small>"}</div>
+      <div class="row profile-actions">${button("edit","编辑",i,"link")}${button("erase","删除",i,"plain danger")}</div>
     </section>`;
   }).join("")}</div>`;
+}
+function setupProfiles() {
+  const all = $("#allProfiles");
+  if (!all) return;
+  const choices = Array.from(document.querySelectorAll('[name="selectedProfile"]'));
+  all.onchange = () => choices.forEach(el => el.checked = all.checked);
+  for (const choice of choices) choice.onchange = () => {
+    all.checked = choices.every(el=>el.checked);
+    all.indeterminate = !all.checked && choices.some(el => el.checked);
+  };
+}
+function editor(p = null) {
+  editing = p;
+  const accounts = state.channel.accounts.map(a=>{
+    const owner = state.profiles.find(x=>x.id===a.profile_id);
+    const taken = owner && owner.id!==p?.id;
+    return `<label class="check"><input type="checkbox" name="recipient" value="${e(a.id)}"
+      ${taken ? "disabled" : ""} ${p?.accounts.includes(a.id) ? "checked" : ""}>
+      ${e(a.label)}${taken ? " · 已绑定 "+e(owner.body.name) : !a.enabled ? " · 推送已关" : ""}</label>`;
+  }).join("");
+  modal(p?"编辑画像":"新建画像",`<div class="stack">
+    <label>画像名称<input id="profileName" maxlength="60" required value="${e(p?.body.name)}" placeholder="例如，深圳后端"></label>
+    <label>求职宣言<textarea id="statement" maxlength="2000" rows="5" required placeholder="例如，想在深圳做 Python 后端，偏好有分布式系统实践的团队。">${e(p?.body.statement)}</textarea>
+      <small>同步时会将所有宣言交给岗位探索模型，请勿填写隐私信息。</small></label>
+    <div class="stack"><h3>接收通知的微信</h3><div class="row recipients">
+      ${accounts || '<a href="#settings">去通知与设置添加 ClawBot</a>'}</div></div>
+    ${checkbox("profileActive","生效",p ? Boolean(p.active) : true)}
+  </div><div class="footer">${button("close","取消")}${button("save","保存","","primary")}</div>`);
+}
+
+function syncTime(value) {
+  if (!value) return "尚未同步";
+  const date = new Date(value);
+  const minutes = Math.max(0, Math.floor((Date.now()-date.getTime())/60000));
+  const ago = minutes < 1 ? "刚刚" : minutes < 60 ? minutes+" 分钟前" :
+    minutes < 1440 ? Math.floor(minutes/60)+" 小时前" : Math.floor(minutes/1440)+" 天前";
+  return `<time datetime="${e(value)}" title="${e(date.toLocaleString("zh-CN",{hour12:false}))}">${minutes<1 ? "刚刚同步" : "同步于 "+ago}</time>`;
 }
 function progressPanel(s) {
   const t = state.progress[s.id];
@@ -222,7 +260,7 @@ function progressPanel(s) {
     <progress aria-label="同步进度" ${t.selected ? `value="${t.collected}"` : ""} max="${t.selected || t.limit}"></progress>`;
   if (s.blocked || !s.version) return siteStatus(s);
   if (s.paused_reason || s.error) return `<small>${e(s.paused_reason || s.error)}</small>`;
-  return `<small>${s.last_full ? `${dt(s.last_full)} 同步 · ${s.collected} 岗` : "尚未同步"}</small>`;
+  return `<small>${syncTime(s.last_full)}</small>`;
 }
 function syncControl(s) {
   const t = state.progress[s.id];
@@ -253,7 +291,7 @@ function siteCards() {
       </div>
     </div>
     <details class="job-list" data-scope="${s.id}" ${expanded.has(s.id) ? "open" : ""}>
-      <summary><span id="count-${s.id}">岗位 · ${s.count}</span></summary>
+      <summary aria-label="${e(s.company)}岗位列表"><span id="count-${s.id}">${s.count}</span></summary>
       <div id="jobs-${s.id}"></div>
     </details></section>`).join("");
 }
@@ -312,13 +350,12 @@ function sources() {
     <section class="card stack">
       <div class="source-filters">
         <label>筛选来源<input id="siteQ" value="${e(filters.source)}" placeholder="公司、域名或范围"></label>
-        <label>求职画像<select id="profileFilter"><option value="">全部岗位 · 生效画像最高分</option>
-        ${state.profiles.filter(p => p.state === "confirmed").map(p => {
-          const ref = p.id + ":" + p.version;
+        <label>求职画像<select id="profileFilter"><option value="">全部岗位</option>
+        ${state.profiles.map(p => {
+          const ref = p.id;
           return `<option value="${e(ref)}" ${filters.profile === ref ? "selected" : ""}>${e(p.body.name)}${p.active ? " · 生效" : ""}</option>`;
         }).join("")}</select></label>
         <label>岗位或城市<input id="search" value="${e(filters.search)}" placeholder="输入关键词"></label>
-        <label>最低分<input type="number" id="minimum" min="0" max="100" value="${filters.minimum}"></label>
         <div class="row filter-actions">${button("filter","筛选","","primary")}${button("resetFilters", "重置", "", "link")}</div>
       </div>
       ${state.sites.some(s=>s.blocked) ? checkbox("includeBlocked", "显示已屏蔽岗位", filters.blocked) : '<input id="includeBlocked" type="checkbox" hidden>'}
@@ -343,7 +380,7 @@ function checkSummary() {
   $("#checkSummary").textContent = count ? `${count} 个来源同步中` : "";
   $('[data-act="stop"][data-id=""]').disabled = !count;
 }
-async function loadJobs(id) {
+async function loadJobs(id, reposition = false) {
   const area = $("#jobs-" + id);
   const s = state.sites.find(x => x.id === id);
   if (s.blocked && !filters.blocked) {
@@ -351,27 +388,37 @@ async function loadJobs(id) {
     return;
   }
   const offset = offsets.get(id) || 0;
-  const params = new URLSearchParams({search: filters.search, minimum: filters.minimum, offset, blocked: filters.blocked});
-  if (filters.profile) {
-    const [profile, version] = filters.profile.split(":");
-    params.set("profile", profile);
-    params.set("version", version);
-  }
+  const limit = pageSizes.get(id) || 20;
+  const params = new URLSearchParams({search: filters.search, profile:filters.profile, offset, limit, blocked:filters.blocked});
   const pending = document.createElement("p");
-  pending.textContent = "正在计算匹配分…";
+  pending.textContent = "正在加载岗位…";
   area.replaceChildren(pending);
   try {
     const data = await api(`scopes/${id}/jobs?${params}`);
     if (!pending.isConnected) return;
-    if (offset && offset >= data.total) {
-      offsets.set(id, 0);
-      return loadJobs(id);
+    offsets.set(id,data.offset);
+    $("#count-" + id).textContent = data.total;
+    if (!data.total) {
+      area.innerHTML = empty("暂无符合条件的岗位", "可以调整筛选条件或同步此来源。");
+      return;
     }
-    $("#count-" + id).textContent = `岗位 · ${data.total} 条`;
-    data.jobs.forEach(j => shownJobs.set(j.id,j));
-    area.innerHTML = data.total
-      ? jobLines(data.jobs) + (data.total > 20 ? `<div class="tools">${offset ? button("prev","上一页",id) : ""}第 ${offset / 20 + 1} / ${Math.ceil(data.total/20)} 页${offset + 20 < data.total ? button("next","下一页",id) : ""}</div>` : "")
-      : empty("暂无符合条件的岗位", "可以调整筛选条件或同步此来源。");
+    const current = data.offset / limit + 1;
+    const pages = Math.ceil(data.total/limit);
+    area.innerHTML = jobLines(data.jobs) + `<div class="row pager">
+      <label>每页<select aria-label="${e(s.company)}每页数量">
+      ${[10,20,50,100].map(n=>`<option ${limit===n?"selected":""}>${n}</option>`).join("")}
+      </select></label>
+      <button data-act="prev" data-id="${id}" ${current===1?"disabled":""} aria-label="上一页">‹</button>
+      <span>${current} / ${pages}</span>
+      <button data-act="next" data-id="${id}" ${current===pages?"disabled":""} aria-label="下一页">›</button>
+    </div>`;
+    const card = $("#source-" + id);
+    if (reposition && card.getBoundingClientRect().top < 0) card.scrollIntoView({block:"start"});
+    area.querySelector(".pager select").onchange = ev => {
+      pageSizes.set(id,Number(ev.target.value));
+      offsets.set(id,0);
+      loadJobs(id,true);
+    };
   } catch (err) {
     if (pending.isConnected) pending.textContent = err.message;
   }
@@ -394,29 +441,25 @@ function setupSources() {
   }
   for (const selector of ["#profileFilter","#includeBlocked"])
     $(selector).onchange = () => applyFilters();
-  for (const selector of ["#search","#minimum"])
-    $(selector).onkeydown = ev => {
+  $("#search").onkeydown = ev => {
       if (ev.key === "Enter" && !ev.isComposing) applyFilters();
     };
   showSources();
   checkSummary();
 }
 function applyFilters(reset = false) {
-  if (!reset && !$("#minimum").reportValidity()) return;
   if (reset) {
     $("#siteQ").value = $("#search").value = $("#profileFilter").value = "";
-    $("#minimum").value = 0;
     $("#includeBlocked").checked = false;
   }
   filters = { source:get("siteQ"),search:get("search"),profile:get("profileFilter"),
-    minimum:Number(get("minimum") || 0),blocked:checked("includeBlocked") };
+    blocked:checked("includeBlocked") };
   offsets.clear();
-  shownJobs.clear();
   for (const s of state.sites) {
     const box = $("#source-" + s.id);
     $("#jobs-" + s.id).replaceChildren();
-    $("#count-" + s.id).textContent = "岗位 · " + s.count;
-    if (!box.hidden && (filters.profile || filters.search || filters.minimum)) {
+    $("#count-" + s.id).textContent = s.count;
+    if (!box.hidden && (filters.profile || filters.search)) {
       box.querySelector(".job-list").open = true;
       expanded.add(s.id);
     }
@@ -438,11 +481,16 @@ async function refreshProgress() {
   for (const s of state.sites) {
     const old = oldSites.find(x => x.id === s.id);
     const current = state.progress[s.id];
+    if (!current && !s.error && s.last_full && $("#run-" + s.id + " time")) {
+      const time = $("#run-" + s.id + " time");
+      const updatedTime = syncTime(s.last_full);
+      if (time.outerHTML !== updatedTime) time.outerHTML = updatedTime;
+    }
     if (current || prior[s.id] || old.run_id !== s.run_id || old.status !== s.status) {
       $("#run-" + s.id).innerHTML = progressPanel(s);
       $("#sync-" + s.id).innerHTML = syncControl(s);
       if (!current) {
-        $("#count-" + s.id).textContent = "岗位 · " + s.count;
+        $("#count-" + s.id).textContent = s.count;
         $("#jobs-" + s.id).replaceChildren();
         if (expanded.has(s.id)) loadJobs(s.id);
       }
@@ -453,293 +501,32 @@ async function refreshProgress() {
   checkSummary();
 }
 function jobLines(list) {
-  return list
-    .map(
-      (
-        j,
-      ) => `<div class="line"><div class="grow"><h3>${e(j.payload.title)}</h3><p>${e(j.payload.company)} · ${e(j.payload.locations.map((x) => x.raw).join(" / ") || "地点待核实")} · ${dt(j.first_seen)}</p>
- <small>${j.blocked ? "已屏蔽 · " : ""}${j.visible ? "" : "已不可见 · "}${status(j.notification || j.stage)}${j.result?.profile_id ? " · " + e(j.result.profile) : ""}</small></div>
- ${badge(j.result?.score == null ? "未评分" : j.result.score + " 分", j.result?.tier === "solo" ? "good" : "")}${button("detail", "详情", j.id, "link")}</div>`,
-    )
-    .join("");
-}
-function fieldInput(key, value, label, type) {
-  return `<input id="${key}" type="${type}" aria-label="${label}" placeholder="${label}" value="${e(value)}">`;
-}
-function scorePanel(result) {
-  if (!result) return "<p>暂无正式评分，可在下方试算。</p>";
-  return `<div class="spread"><h3>${e(result.profile)} </h3><b class="score">${result.score ?? "未评分"} · ${status(result.tier)}</b></div>
- ${result.rows.map((r) => `<div class="line"><strong>${r.label}</strong><div class="grow"><p>${e(r.actual)}</p><small>画像条件 · ${e(r.want)}</small></div>${r.points} / ${r.weight}</div>`).join("")}<p class="danger">${e(result.reasons.join("、"))}</p>${result.analysis ? `<pre>${e(result.analysis)}</pre>` : ""}`;
-}
-function jobDetail(j) {
-  jobFocus = j;
-  const p = j.payload;
-  modal(
-    "岗位详情",
-    `<div class="stack"><h2>${e(p.title)}</h2><p>${e([p.company, p.group, p.department, p.team, p.category, p.locations.map((x) => x.raw).join("/")].filter(Boolean).join(" · "))}</p><div>${link(p.original_url, "岗位原文")}</div>
- <p>编号 ${e(p.external_id)}　·　首次发现 ${dt(j.first_seen)}</p><div class="hint ${p.experience.state === "conflict" ? "warn" : "good"}">经验 ${e(p.experience.raw.join(" / ") || "未披露")} ${p.experience.state === "conflict" ? "（要求冲突，需核实）" : ""}　·　薪资 ${e(p.salary.raw || "未披露")}</div>
- <div id="scorePanel">${scorePanel(j.result)}</div>
- <div class="row"><select id="trialProfile" aria-label="试算画像">${state.profiles.map((x, i) => `<option value="${i}" ${j.result?.profile_id === x.id && j.result?.version === x.version ? "selected" : ""}>${e(x.body.name)}</option>`).join("")}</select>${state.profiles.length ? button("trial", "仅试算", "", "primary") : "请先添加画像"}</div>
- <h3>岗位职责</h3><p class="text">${e(p.responsibilities || "请查看官网详情")}</p><h3>岗位要求</h3><p class="text">${e(p.requirements || "请查看官网详情")}</p></div>`,
-  );
-}
-const dims = {
-  role: "职位",
-  location: "地点",
-  experience: "经验",
-  organization: "组织",
-  industry: "行业",
-  salary: "薪资",
-  skill: "技能",
-};
-const lists = {
-  roles: "目标职位",
-  locations: "目标地点",
-  organizations: "意向组织",
-  industries: "行业",
-  skill_targets: "目标技能",
-  exclude_keywords: "排除词",
-  skills: "已有技能",
-  projects: "项目经历",
-};
-const weights = [30, 20, 20, 10, 10, 10, 10];
-function aliasRow(role = "", aliases = []) {
-  return `<div class="alias-row">
-    <input class="role" aria-label="目标职位" placeholder="目标职位" value="${e(role)}">
-    <span aria-hidden="true">→</span>
-    <input class="terms" aria-label="职位别名" placeholder="别名用逗号分隔" value="${e(aliases.join("，"))}">
-    <button class="plain danger" data-act="removeAlias" aria-label="移除别名组">×</button>
-  </div>`;
-}
-function readAliases() {
-  const result = Object.create(null);
-  for (const row of document.querySelectorAll(".alias-row")) {
-    const name = row.querySelector(".role").value.trim();
-    const terms = row.querySelector(".terms").value.split(/[,，、]/).map(s=>s.trim()).filter(Boolean);
-    if (!name && !terms.length) continue;
-    if (!name || !terms.length) throw Error("请填写职位和对应别名");
-    result[name] = [...new Set([...(result[name] || []),...terms])];
-  }
-  return result;
-}
-function editor(p = {}, id = null) {
-  editing = { p: {...p}, id, history: [], busy: false };
-  $("#modal").classList.add("wide");
-  modal(
-    id ? "编辑画像" : "新建画像",
-    `<div class="row edit-tabs"><button data-act="tabManual" aria-pressed="true">手动填写</button><button data-act="tabAssistant" aria-pressed="false">${icon("ai")} AI 对话</button></div>
- <div class="profile-layout"><section class="manual stack">
- <h3>手动填写</h3>
- ${field("name", "画像名称 *", p.name || "", "text", "例：广深后端开发")}
- <div class="fields">${Object.entries(lists)
-   .filter(([key])=>!["skills","projects"].includes(key))
-   .map(([k, v]) => field(k, v, (p[k] || []).join("，"), "text", k==="roles" ? "多个职位用逗号分隔" : ""))
-   .join("")}
- ${field("max_required_months", "经验要求上限（月）", p.max_required_months, "number")}
- ${field("min_monthly_cny", "最低月薪（税前 / 元）", p.min_monthly_cny, "number")}
- </div>
- <details class="experience"><summary>个人经历</summary><div class="fields">
-   ${field("experience_months", "实际经验（月）", p.experience_months, "number")}
-   ${field("education", "教育经历", p.education)}
-   ${field("skills",lists.skills,(p.skills || []).join("，"))}
-   ${field("projects",lists.projects,(p.projects || []).join("，"))}
- </div><div id="evidence" class="hint good" ${p.evidence?.length ? "" : "hidden"}>${e(p.evidence?.join(" · "))}</div></details>
- <details class="alias-editor"><summary>职位别名</summary>
-   <div id="aliasList">${Object.entries(p.role_aliases ?? { 后端开发: ["后台开发"] }).map(([role,terms])=>aliasRow(role,terms)).join("")}</div>
-   ${button("addAlias","添加别名组","","link","plus")}</details>
- <details><summary>评分设置</summary>
- ${Object.entries(dims)
-   .map(
-     ([key, label], i) =>
-       `<div class="line"><div class="grow">${label}</div><div style="width:90px">${fieldInput("w" + key, p.weights?.[key] ?? weights[i], label + "权重", "number")}</div>${checkbox("req" + key, "必选", p.required_dimensions?.includes(key))}</div>`,
-   )
-   .join("")}
- <div class="pad">${checkbox("strict", "必选信息未披露时直接排除", p.strict_unknown)}</div>
-</details></section>${assistantPanel()}</div>
- <div class="footer">${button("draft", "保存草稿") + button("save", "保存") + button("saveActive", "保存并生效", "", "primary")}</div>`,
-  );
-  setupAssistant();
-}
-function readProfile(requireName = true) {
-  const p = {
-    ...editing.p,
-    name: get("name"),
-    education: get("education"),
-    required_dimensions: [],
-    weights: {},
-    strict_unknown: checked("strict"),
-  };
-  if (!p.name && requireName) throw Error("请填写画像名称");
-  if (!p.name) p.name = "求职意向";
-  for (const key of Object.keys(lists))
-    p[key] = get(key)
-      .split(/[，,、\n]/)
-      .map((x) => x.trim())
-      .filter(Boolean);
-  for (const key of [
-    "experience_months",
-    "max_required_months",
-    "min_monthly_cny",
-  ])
-    p[key] = get(key) === "" ? null : Number(get(key));
-  for (const key of Object.keys(dims)) {
-    p.weights[key] = Number(get("w" + key));
-    if (checked("req" + key)) p.required_dimensions.push(key);
-  }
-  p.role_aliases = readAliases();
-  return p;
-}
-function assistantPanel() {
-  const models = modelNames("profile");
-  const allowed = state.profile_access.allowed;
-  const destinations = models.map(m=>`<small>${e(m.name)} · ${e(m.base_url)}</small>`).join("");
-  return `<section class="chat-panel">
-    <div class="spread"><h3>${icon("ai")} AI 对话</h3>
-      ${models.length ? `<details class="destinations"><summary>${e(models[0].name)}${models.length>1 ? " 等 "+models.length+" 个模型" : ""}</summary>${destinations}</details>` : ""}
-    </div>
-    <div class="chat-empty">${icon("ai")}<span>${models.length ? "你想找什么工作？" : "尚未配置画像助手"}</span></div>
-    <div class="messages" id="chatLog" role="log" aria-live="polite"></div>
-    <div class="compose">
-      <textarea id="text" rows="4" maxlength="45000" placeholder="输入消息…" aria-label="对话或简历预览"></textarea>
-      <small id="chatStatus" role="status"></small>
-      <div class="privacy">${checkbox("consent",models.length ? "我已脱敏，同意将资料和对话发送给上述模型" : "我已脱敏，同意在本机解析简历",allowed)}</div>
-      <div class="spread"><label class="fileLabel" for="file">${icon("plus")} 上传简历<input type="file" id="file" accept=".md,.markdown,.txt,.pdf,.docx,.doc,.png,.jpg,.jpeg,.webp" ${allowed ? "" : "disabled"}></label>
-      <button data-act="ask" class="primary" ${allowed && models.length ? "" : "disabled"}>发送</button></div>
-    </div></section>`;
-}
-function setEditorTab(assistant) {
-  $(".profile-layout").classList.toggle("chat-tab", assistant);
-  $('[data-act="tabManual"]').setAttribute("aria-pressed", String(!assistant));
-  $('[data-act="tabAssistant"]').setAttribute("aria-pressed", String(assistant));
-  $("#modal").scrollTop = 0;
-}
-function setupAssistant() {
-  const area = $("#text"), file = $("#file"), send = $('[data-act="ask"]'), notice = $("#chatStatus");
-  const consent = $("#consent");
-  const session = editing;
-  function controls() {
-    file.disabled = !consent.checked || consent.disabled;
-    send.disabled = file.disabled || !modelNames("profile").length;
-  }
-  consent.onchange = async () => {
-    consent.disabled = true;
-    controls();
-    try {
-      const updated = await api("profiles/consent","PUT",{target:state.profile_access.target,allowed:consent.checked});
-      if (editing === session) state.profile_access = updated;
-    } catch (err) {
-      consent.checked = state.profile_access.allowed;
-      notice.textContent = err.message;
-    } finally {
-      consent.disabled = false;
-      controls();
-    }
-  };
-  area.onkeydown = event => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      if (!editing.busy) send.click();
-    }
-  };
-  file.onchange = async () => {
-    const selected = file.files[0];
-    if (!selected || editing.busy) return;
-    file.value = "";
-    if (selected.size > 10*1024*1024) return toast("文件过大，请精简后上传");
-    if (!consent.checked || consent.disabled) return;
-    consent.disabled = true;
-    session.busy = true;
-    area.disabled = file.disabled = send.disabled = true;
-    notice.textContent = "正在本机解析…";
-    try {
-      const res = await post("materials/preview?target=" + state.profile_access.target + "&ext=" + encodeURIComponent(selected.name.split(".").pop()), selected);
-      if (editing !== session) return;
-      area.value = [area.value, res.text].filter(Boolean).join("\n");
-      area.classList.add("preview");
-      notice.textContent = "已在本机解析，请核对后发送。";
-    } catch (err) {
-      notice.textContent = err.message;
-    } finally {
-      session.busy = false;
-      area.disabled = consent.disabled = false;
-      controls();
-    }
-  };
-}
-function bubble(role, text) {
-  const log = $("#chatLog");
-  const element = document.createElement("div");
-  element.className = "bubble " + role;
-  element.innerHTML = `<small>${role === "user" ? "我" : "AI 助手"}</small>${e(text)}`;
-  log.append(element);
-  log.scrollTop = log.scrollHeight;
-  return element;
-}
-function fillProfile(changes, before) {
-  const labels = {...lists, name:"画像名称",education:"教育经历",experience_months:"实际经验",
-    max_required_months:"经验门槛",min_monthly_cny:"期望薪资"};
-  const changed = [];
-  for (const [key,value] of Object.entries(changes)) {
-    if (key === "evidence") {
-      editing.p.evidence = value;
-      $("#evidence").textContent = value.join(" · ");
-      $("#evidence").hidden = !value.length;
-    } else if (Object.hasOwn(labels,key)) {
-      const input = $("#" + key);
-      if (input.value !== before[key]) continue;
-      const next = Array.isArray(value) ? value.join("，") : String(value);
-      if (next !== input.value) {
-        input.value = next;
-        changed.push(labels[key]);
-        if (input.closest(".experience")) $(".experience").open = true;
-        input.classList.add("filled");
-        setTimeout(() => input.classList.remove("filled"), 2200);
-      }
-    }
-  }
-  return changed;
-}
-async function askAssistant() {
-  const session = editing, area = $("#text"), notice = $("#chatStatus");
-  if (session.busy || !state.profile_access.allowed) return;
-  const text = get("text");
-  if (!text || text.length > 45000) throw Error("请提供 1 到 45000 字的脱敏内容");
-  const current = readProfile(false);
-  const before = Object.fromEntries([...document.querySelectorAll(".manual input")].map(el => [el.id,el.value]));
-  session.busy = true;
-  area.value = "";
-  area.classList.remove("preview");
-  $("#consent").disabled = $("#file").disabled = true;
-  const mine = bubble("user", text);
-  notice.textContent = "正在整理画像…";
-  try {
-    const result = await post("profiles/draft", {
-      text, current, history: session.history.slice(-12),
-      target:state.profile_access.target
-    });
-    if (editing !== session) return;
-    const changed = fillProfile(result.profile,before);
-    const reply = result.question || "已整理好，可以继续补充或保存。";
-    session.history.push({role:"user",content:text.slice(0,2000)},{role:"assistant",content:reply});
-    bubble("assistant",reply);
-    notice.textContent = changed.length ? "已回填 · " + changed.join("、") : "已保留当前表单";
-  } catch (err) {
-    if (editing !== session) return;
-    mine.remove();
-    area.value = [text,area.value].filter(Boolean).join("\n");
-    notice.textContent = err.message;
-  } finally {
-    session.busy = false;
-    if (editing === session) $("#consent").disabled = $("#file").disabled = false;
-  }
+  return list.map(({payload:job,profiles})=>{
+    const city = job.locations.map(x=>x.raw).join(" / ") || "城市未注明";
+    const experience = job.experience?.raw?.join(" / ") || "经验未注明";
+    const date = job.published_at ? job.published_at.slice(0,10)+" 发布"
+      : job.updated_at ? job.updated_at.slice(0,10)+" 更新" : "发布时间未注明";
+    const tags = profiles.slice(0,3).map(p=>
+      `<span title="${e(p.name)}" style="--tone:${p.relevance}%">${e(p.name)}</span>`).join("");
+    return `<details class="job-row">
+      <summary>
+        <span class="job-main">
+          <a class="job-title" href="${e(job.original_url || job.canonical_url)}" target="_blank" rel="noopener noreferrer">${e(job.title)}${icon("open")}</a>
+          <span class="job-meta">${[page==="home"?job.company:"",city,experience,date].filter(Boolean).map(e).join(" · ")}</span>
+        </span>
+        <span class="job-tags">${tags}</span>
+        <span class="fold">${icon("down")}</span>
+      </summary>
+      <dl class="job-body">${[["职责",job.responsibilities],["要求",job.requirements],["部门",job.department||job.team]].map(([key,value])=>
+        `<dt>${key}</dt><dd>${e(value || "未注明")}</dd>`).join("")}</dl>
+    </details>`;
+  }).join("");
 }
 function settings() {
   const s = state.settings;
   const opts = {
     interval_minutes: "检查间隔（分钟）",
     site_budget_minutes: "单站预算（分钟）",
-    solo_min_score: "单发门槛",
-    digest_min_score: "汇总最低分",
     digest_max_jobs: "每条汇总最多岗位",
     text_budget_chars: "单条消息字符预算",
   };
@@ -763,7 +550,7 @@ function channel() {
       "为每个微信取个备注名，扫码绑定后可独立开启推送。",
       "bell",
     );
-  return `<div class="hint good">已启用 ${enabled_count} / ${accounts.length} 个账号，${ready_count} 个会话就绪。每条新通知都会发给全部启用的账号。</div>
+  return `<div class="hint good">已启用 ${enabled_count} / ${accounts.length} 个账号，${ready_count} 个会话就绪。在「我的画像」中分配接收账号。</div>
   ${accounts.map(accountCard).join("")}`;
 }
 
@@ -781,6 +568,7 @@ function accountCard(account) {
     stage,
     error,
   } = account;
+  const boundProfile = state.profiles.find(p=>p.id===account.profile_id);
   const toggle = enabled || (confirmed && !binding && !account.invalid);
   const controls = [];
   if (binding) {
@@ -788,7 +576,7 @@ function accountCard(account) {
   } else {
     if (bound && !confirmed && !account.invalid)
       controls.push(button("confirm", "确认本人接收", id, "primary"));
-    if (ready && enabled) controls.push(button("testSend", "单独试发", id));
+    if (ready && enabled && boundProfile?.active) controls.push(button("testSend", "单独试发", id));
     controls.push(
       button(
         "bind",
@@ -805,7 +593,7 @@ function accountCard(account) {
     <div class="spread"><h3>${e(label)}</h3>
       <button type="button" role="switch" aria-label="${e(label)} 接收岗位推送" aria-checked="${enabled}" data-act="toggleWechat" data-id="${e(id)}" class="push-toggle" ${toggle ? "" : "disabled"}>${enabled ? "推送已开" : "推送已关"}<i></i></button>
     </div>
-    <small>${e(stage)}</small>
+    <small>${e(stage)} · ${boundProfile ? e(boundProfile.body.name) + (boundProfile.active ? "" : "（已停用）") : "未分配画像"}</small>
     ${error ? `<p class="danger">${e(error)}</p>` : ""}
     ${image && !needs_code ? `<img alt="${e(label)} 的绑定二维码" class="qr" src="${e(image)}">` : ""}
     ${needs_code ? `<div class="row block"><label>手机验证码<input id="code-${e(id)}" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="12"></label>${button("code", "提交验证码", id, "primary")}</div>` : ""}
@@ -867,7 +655,6 @@ async function render() {
   if (seq !== renderId || current !== page) return;
   state = updated;
   rows = data;
-  shownJobs.clear();
   $("#nav").innerHTML = Object.entries(pages)
     .map(
       ([key, name]) =>
@@ -883,6 +670,7 @@ async function render() {
   }[page];
   $("#content").innerHTML = { home, profiles, sources, settings }[page]();
   if (page === "sources") setupSources();
+  if (page === "profiles") setupProfiles();
 }
 async function act(a, id) {
   const s = state.sites.find((x) => x.id === Number(id)),
@@ -896,53 +684,35 @@ async function act(a, id) {
       return;
     case "refresh":
       return render();
-    case "addAlias":
-      $("#aliasList").insertAdjacentHTML("beforeend",aliasRow());
-      $("#aliasList .alias-row:last-child .role").focus();
-      return;
     case "newProfile":
       return editor();
-    case "tabManual":
-    case "tabAssistant":
-      return setEditorTab(a === "tabAssistant");
     case "edit":
-      return editor(p.body, p.id);
-    case "clone":
-      return editor({ ...p.body, name: p.body.name + " · 副本" });
-    case "ask":
-      return askAssistant();
-    case "draft":
-    case "save":
-    case "saveActive": {
-      if (editing.busy) throw Error("请等待本轮处理完成再保存");
-      const latest = Math.max(
-        ...state.profiles
-          .filter((x) => x.id === editing.id)
-          .map((x) => x.version),
-        0,
-      );
+      return editor(p);
+    case "save": {
+      if (!get("profileName") || !get("statement")) throw Error("请填写名称和求职宣言");
+      const accounts = Array.from(document.querySelectorAll('[name="recipient"]:checked'), el=>el.value);
       await post("profiles", {
-        id: editing.id,
-        version: latest || null,
-        profile: readProfile(),
-        draft: a === "draft",
-        activate: a === "saveActive",
+        id: editing?.id, version:editing?.version,
+        profile:{name:get("profileName"),statement:get("statement")},
+        activate:checked("profileActive"), accounts,
       });
       closeModal();
-      location.hash = "profiles";
+      if (page!=="profiles") { location.hash="profiles"; return; }
       break;
     }
+    case "activateSelected":
+    case "pauseSelected":
     case "activate":
-    case "disableProfile":
-      await post(
-        "profiles/activate",
-        { id: p.id, version: p.version, active: a === "activate" },
-      );
-      msg = "已更新，下轮生效";
+    case "disableProfile": {
+      const ids = a.endsWith("Selected") ?
+        Array.from(document.querySelectorAll('[name="selectedProfile"]:checked'), el=>el.value) : [p.id];
+      if (!ids.length) throw Error("请先选择画像");
+      await post("profiles/activate", {ids,active:a==="activate" || a==="activateSelected"});
+      msg = "已更新画像状态";
       break;
+    }
     case "erase":
-      if (!confirm("删除该画像所有版本、分析和相关未发通知？此操作无法撤销。"))
-        return;
+      if (!confirm("删除该画像并解除微信绑定？未发通知将取消。")) return;
       await api("profiles/" + p.id, "DELETE");
       break;
     case "logout":
@@ -1026,26 +796,14 @@ async function act(a, id) {
       closeModal();
       break;
     }
-    case "detail":
-      return jobDetail(shownJobs.get(Number(id)) || rows.find(x => page === "home" && x.id === Number(id)) || await api("jobs/" + id));
-    case "trial": {
-      const selected = state.profiles[get("trialProfile")];
-      $("#scorePanel").innerHTML = scorePanel(
-        await post("jobs/" + jobFocus.id + "/preview-match", {
-          id: selected.id,
-          version: selected.version,
-        }),
-      );
-      return;
-    }
     case "filter":
     case "resetFilters":
       return applyFilters(a === "resetFilters");
     case "prev":
     case "next": {
       const scope = Number(id);
-      offsets.set(scope, Math.max(0, (offsets.get(scope)||0)+(a==="next"?20:-20)));
-      return loadJobs(scope);
+      offsets.set(scope, Math.max(0, (offsets.get(scope)||0)+(a==="next"?1:-1)*(pageSizes.get(scope)||20)));
+      return loadJobs(scope,true);
     }
     case "config": {
       const newSettings = { ...state.settings };
@@ -1149,7 +907,6 @@ async function act(a, id) {
 document.addEventListener("click", async (ev) => {
   const b = ev.target.closest("[data-act]");
   if (!b) return;
-  if (b.dataset.act === "removeAlias") return b.closest(".alias-row").remove();
   b.disabled = true;
   try {
     await act(b.dataset.act, b.dataset.id);
@@ -1171,7 +928,7 @@ setInterval(async () => {
   try {
     if (page === "settings") {
       await refreshChannel();
-    } else if (page === "home") await render();
+    } else if (page === "home" && !$(".job-row[open]")) await render();
   } catch {
     toast("本机服务连接中断");
   }

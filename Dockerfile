@@ -6,7 +6,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && python -m playwright install --with-deps chromium --only-shell \
     && apt-get update \
-    && apt-get install -y --no-install-recommends antiword tesseract-ocr tesseract-ocr-chi-sim fonts-noto-cjk \
+    && apt-get install -y --no-install-recommends fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 careerwatchdog
 COPY career_watchdog ./career_watchdog

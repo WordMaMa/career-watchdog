@@ -1,13 +1,11 @@
-import io
+import json
 import secrets
 from contextlib import contextmanager
 
 import pytest
-from docx import Document
 from fastapi.testclient import TestClient
 
 from career_watchdog import ai, builder
-from career_watchdog.materials import extract
 from career_watchdog.settings import ModelConfig
 from career_watchdog.sources import Rules
 from career_watchdog.web import create_app
@@ -34,83 +32,52 @@ def test_api_boundary_and_profile(client):
     assert client.post("/api/check", headers={"origin": "https://other.com"}).status_code == 403
     assert client.post("/api/check?scope=999").status_code == 400
     resp = client.post(
-        "/api/profiles", json={"profile": {"name": "前端", "locations": ["上海"]}, "activate": True}
+        "/api/profiles",
+        json={"profile": {"name": "前端", "statement": "想在上海做前端"}, "activate": True},
     )
     assert resp.status_code == 200
     ref = resp.json()
     assert (
         client.post(
-            "/api/profiles", json={"profile": {"name": "开发"}, "id": ref["id"], "version": 0}
+            "/api/profiles",
+            json={"profile": {"name": "开发", "statement": "开发"}, "id": ref["id"], "version": 0},
         ).status_code
         == 400
     )
-    client.post("/api/profiles/activate", json={**ref, "active": False})
+    client.post("/api/profiles/activate", json={"ids": [ref["id"]], "active": False})
     assert not client.get("/api/status").json()["profiles"][0]["active"]
     client.delete("/api/profiles/" + ref["id"])
     assert not client.get("/api/status").json()["profiles"]
     assert client.get("/docs").status_code == 404
 
 
-def authorize(client, allowed: bool = True) -> str:
-    """模拟用户主动授予或撤销当前画像模型的权限。"""
-    state = client.get("/api/status").json()
-    client.headers["x-career-watchdog-token"] = state["token"]
-    target = state["profile_access"]["target"]
-    result = client.put("/api/profiles/consent", json={"target": target, "allowed": allowed})
-    assert result.json()["allowed"] == allowed
-    return target
-
-
-def test_redaction_and_local_material(client):
+def test_minimal_profile_and_binding(client):
     client.headers["x-career-watchdog-token"] = client.get("/api/status").json()["token"]
-    body = "求职者 13812345678 a@example.com".encode()
-    assert client.post("/api/materials/preview?ext=txt", content=body).status_code == 400
-    target = authorize(client)
-    res = client.post("/api/materials/preview?ext=txt&target=" + target, content=body)
-    assert res.json()["text"].count("[已遮盖]") == 2
-    doc = Document()
-    doc.add_paragraph("SQL")
-    output = io.BytesIO()
-    doc.save(output)
-    assert "SQL" in extract(output.getvalue(), "docx")
-
-
-def test_model_boundaries(monkeypatch):
-    calls = []
-
-    def reply(*args, **kwargs):
-        calls.append(kwargs)
-
-        class Result:
-            def raise_for_status(self):
-                pass
-
-            def json(self):
-                return {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": '{"profile":{"name":"后端","roles":["开发"]},"question":"意向城市？"}'
-                            }
-                        }
-                    ]
-                }
-
-        return Result()
-
-    monkeypatch.setattr(ai.httpx, "post", reply)
-    conf = ModelConfig(
-        name="m", enabled=True, base_url="https://example.org/v1", purposes=["profile"]
+    for path in ("materials/preview", "profiles/draft", "jobs/1/preview-match"):
+        assert client.post("/api/" + path).status_code in (404, 405)
+    for invalid in (
+        {"name": "研发"},
+        {"name": "研发", "statement": " "},
+        {"name": "研发", "statement": "后端", "roles": ["设计"]},
+    ):
+        assert client.post("/api/profiles", json={"profile": invalid}).status_code == 422
+    ids = [
+        client.post("/api/wechat/accounts", json={"label": name}).json()["id"]
+        for name in ["甲", "乙"]
+    ]
+    request = {"profile": {"name": "研发", "statement": "后端"}, "activate": True, "accounts": ids}
+    ref = client.post("/api/profiles", json=request).json()
+    assert client.post("/api/profiles", json=request).status_code == 400
+    profiles = client.get("/api/status").json()["profiles"]
+    assert len(profiles) == 1 and profiles[0]["body"] == request["profile"]
+    assert set(profiles[0]["accounts"]) == set(ids)
+    assert client.post("/api/profiles", json={**ref, **request, "accounts": [ids[1]]}).is_success
+    accounts = client.get("/api/wechat/accounts").json()["accounts"]
+    assert [a["profile_id"] for a in accounts] == [None, ref["id"]]
+    assert client.delete("/api/profiles/" + ref["id"]).is_success
+    assert all(
+        a["profile_id"] is None for a in client.get("/api/wechat/accounts").json()["accounts"]
     )
-    with pytest.raises(ValueError):
-        ai.draft(conf, "开发", False)
-    with pytest.raises(ValueError):
-        ai.draft(conf, "13812345678", True)
-    with pytest.raises(ValueError):
-        ai.ask(conf, "adapter", "", {})
-    assert not calls
-    assert ai.draft(conf, "想做开发", True)["profile"]["name"] == "后端"
-    assert len(calls) == 1
 
 
 def test_generated_versions_are_gated(service, monkeypatch, tmp_path):
@@ -191,7 +158,7 @@ def test_login_is_required_and_persistent(tmp_path, monkeypatch):
         assert browser.get("/api/status").is_success
 
 
-def test_chat_and_probe(client, monkeypatch):
+def test_probe(client, monkeypatch):
     state = client.get("/api/status").json()
     client.headers["x-career-watchdog-token"] = state["token"]
     conf = state["settings"]
@@ -201,31 +168,12 @@ def test_chat_and_probe(client, monkeypatch):
 
     def reply(config, instruction, payload):
         calls.append(payload)
-        if "text" in payload:
-            return {
-                "profile": {"locations": ["深圳"], "weights": {"salary": 0}},
-                "question": "期望薪资？",
-            }
         return {"ok": True}
 
     monkeypatch.setattr(ai, "_complete", reply)
     assert client.post("/api/model/test").json()["ok"]
     assert client.get("/api/status").json()["probes"]["0"]["name"] == "model"
     assert calls == [{"message": "hello"}]
-    turn = {
-        "text": "深圳",
-        "history": [{"role": "assistant", "content": "想在哪工作？"}],
-        "current": {"name": "后端", "roles": ["开发"]},
-        "target": authorize(client),
-    }
-    assert client.post("/api/profiles/draft", json=turn).json()["profile"] == {
-        "locations": ["深圳"]
-    }
-    assert calls[-1]["history"] == turn["history"]
-    assert calls[-1]["current"]["roles"] == ["开发"]
-    turn["current"]["name"] = "13812345678"
-    assert client.post("/api/profiles/draft", json=turn).status_code == 400
-    assert len(calls) == 2
     conf["models"][0]["enabled"] = False
     client.put("/api/settings", json=conf)
     assert not client.get("/api/status").json()["probes"]
@@ -241,54 +189,42 @@ def test_limits_and_activation(client):
     assert client.patch("/api/scopes/1", json={"job_limit": 8}).json()["job_limit"] == 8
     assert client.get("/api/sites").json()[1]["job_limit"] == 50
     a, b = [
-        client.post("/api/profiles", json={"profile": {"name": name}, "activate": True}).json()
+        client.post(
+            "/api/profiles", json={"profile": {"name": name, "statement": name}, "activate": True}
+        ).json()
         for name in ["后端", "数据"]
     ]
-    client.post("/api/profiles/activate", json={**b, "active": False})
-    active = [p["id"] for p in client.get("/api/status").json()["profiles"] if p["active"]]
-    assert active == [a["id"]]
+    ids = [a["id"], b["id"]]
+    url = "/api/profiles/activate"
+    assert client.post(url, json={"ids": ids + ["不存在"], "active": False}).status_code == 400
+    assert all(p["active"] for p in client.get("/api/status").json()["profiles"])
+    assert client.post(url, json={"ids": ids, "active": False}).is_success
+    assert not any(p["active"] for p in client.get("/api/status").json()["profiles"])
+    assert client.post(url, json={"ids": ids}).is_success
+    assert all(p["active"] for p in client.get("/api/status").json()["profiles"])
+    assert client.post("/api/check?scope=1").status_code == 400
+    for invalid in [0, -1, 101]:
+        assert client.get(f"/api/scopes/1/jobs?limit={invalid}").status_code == 400
 
 
-def test_markdown_consent_and_revocation(client, tmp_path):
-    from career_watchdog.service import Service
-
-    target = authorize(client)
-    preview = "/api/materials/preview?ext=MD&target=" + target
-    raw = "# 研发经历\n- SQL\n- a@example.org\n[链接](https://example.org)".encode("utf-8-sig")
-    value = client.post(preview, content=raw).json()["text"]
-    assert value.startswith("# 研发经历") and value.count("[已遮盖]") == 2
-    assert extract("岗位".encode("gb18030"), "markdown") == "岗位"
-    assert Service(tmp_path).profile_access()["allowed"]
-    authorize(client, False)
-    assert client.post(preview, content=raw).status_code == 400
-    assert not Service(tmp_path).profile_access()["allowed"]
-
-
-def test_model_list_and_consent(client, monkeypatch, tmp_path):
-    import json
-
-    authorize(client)
+def test_model_list(client, monkeypatch, tmp_path):
+    client.headers["x-career-watchdog-token"] = client.get("/api/status").json()["token"]
     one = {"name": "a", "enabled": True, "base_url": "https://one.example.org/v1"}
     two = dict(one, name="b", base_url="https://two.example.org/v1")
     response = client.put("/api/models", json={"models": [one, two]})
     assert response.is_success
-    assert not client.get("/api/status").json()["profile_access"]["allowed"]
-    target = authorize(client)
     assert client.put("/api/models", json={"models": [two, one]}).is_success
-    assert client.get("/api/status").json()["profile_access"]["allowed"]
     attempts = []
 
     def reply(model, instruction, payload):
         attempts.append(model.name)
         if model.name == "b":
             raise ValueError("模拟超时")
-        return {"profile": {"name": "测试"}, "ok": True}
+        return {"ok": True}
 
     monkeypatch.setattr(ai, "_complete", reply)
-    data = {"target": target, "text": "研发"}
-    assert client.post("/api/profiles/draft", json=data).is_success
-    assert attempts == ["b", "a"]
     assert client.post("/api/model/test").json()["index"] == 1
+    assert attempts == ["b", "a"]
     assert client.post("/api/model/test?index=0").json()["ok"] is False
     assert client.put("/api/models", json={"models": [one, one]}).status_code == 422
     assert (
@@ -302,5 +238,3 @@ def test_model_list_and_consent(client, monkeypatch, tmp_path):
     assert len(client.get("/api/models").json()["models"]) == 2
     config.write_text(json.dumps({"models": [one]}), encoding="utf8")
     assert client.post("/api/settings/reload").is_success
-    assert client.post("/api/profiles/draft", json=data).status_code == 400
-    assert not client.get("/api/status").json()["profile_access"]["allowed"]

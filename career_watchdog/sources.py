@@ -30,6 +30,7 @@ class Rules(Input):
     experience: str = ""
     salary: str = ""
     display_id: str = ""
+    published_at: str = ""
     updated_at: str = ""
     next_page: str = ""
     id_query: str = ""
@@ -287,6 +288,7 @@ def summaries(page: Page, rules: Rules) -> list[dict]:
             "experience",
             "salary",
             "display_id",
+            "published_at",
             "updated_at",
         )
     }
@@ -297,24 +299,28 @@ def summaries(page: Page, rules: Rules) -> list[dict]:
         for(const [key,sel] of Object.entries(fields)){
           if(sel) obj[key]=(sel===':scope'?card:card.querySelector(sel))?.innerText?.trim() || '';
         }
-        obj.updated_at ||= card.innerText.match(/20\\d{2}[-./年]\\d{1,2}[-./月]\\d{1,2}/)?.[0] || '';
+        obj.published_at ||= card.innerText.match(/(?:发布(?:时间|日期|于)?|上架时间)[：:\\s]*(20\\d{2}[-./年]\\d{1,2}[-./月]\\d{1,2})/)?.[1] || '';
+        if(!obj.published_at) obj.updated_at ||= card.innerText.match(/20\\d{2}[-./年]\\d{1,2}[-./月]\\d{1,2}/)?.[0] || '';
         obj.url=(link?card.querySelector(link):card)?.getAttribute('href')||'';
         return obj
     })""",
         {"fields": fields, "link": rules.link},
     )
     for row in raw:
-        date = re.search(
-            r"(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?",
-            row.get("updated_at") or "",
-        )
-        row["updated_at"] = None
-        if date:
-            try:
-                row["updated_at"] = datetime(*(int(v or 0) for v in date.groups())).isoformat()
-            except ValueError:
-                pass
+        for field in ("published_at", "updated_at"):
+            row[field] = parse_date(row.get(field) or "")
     return raw
+
+
+def parse_date(value: str) -> str | None:
+    """保留来源标注的日期类型，不把更新时间当成发布时间。"""
+    date = re.search(r"(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?", value)
+    if date:
+        try:
+            return datetime(*(int(v or 0) for v in date.groups())).isoformat()
+        except ValueError:
+            pass
+    return None
 
 
 def linked(row: dict) -> bool:
@@ -364,9 +370,15 @@ def detail_record(page: Page, site: dict, rules: Rules, item: Listing) -> Listin
         public_url(tab.url, site["host"])
         if rules.identity(detail_url(tab.url, site["host"])) != rules.identity(item.url):
             raise ValueError("详情编号不一致")
+        text = tab.locator("body").inner_text()
+        if not item.published_at:
+            stamp = re.search(
+                r"发布(?:时间|日期|于)?[：:\s]*(20\d{2}[-./年]\d{1,2}[-./月]\d{1,2})", text[:1500]
+            )
+            if stamp:
+                item.published_at = parse_date(stamp[1])
         if site["site_key"] in BUILTINS and not (rules.requirements or rules.responsibilities):
             tab.get_by_text(re.compile(r"^(岗位|职位)要求[：:]?$")).first.wait_for()
-            text = tab.locator("body").inner_text()
             main = re.split(r"相关职位|推荐职位|相关推荐|你可能有兴趣", text)[0]
             fields = re.split(r"(?:岗位|职位)(?:职责|描述|要求)[：:]?", main)
             if len(fields) < 3:

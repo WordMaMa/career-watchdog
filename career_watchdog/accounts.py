@@ -50,7 +50,11 @@ class Accounts:
     def status(self) -> dict:
         """仅返回账号摘要，凭证和微信身份不进入接口响应。"""
         with self.lock:
-            accounts = [dict(id=key, **ch.status()) for key, ch in self.channels.items()]
+            bindings = {a["id"]: a["profile_id"] for a in self.store.accounts()}
+            accounts = [
+                dict(id=key, profile_id=bindings.get(key), **ch.status())
+                for key, ch in self.channels.items()
+            ]
         return {
             "accounts": accounts,
             "enabled_count": sum(a["enabled"] for a in accounts),

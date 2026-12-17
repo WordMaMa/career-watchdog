@@ -16,18 +16,18 @@ CREATE TABLE IF NOT EXISTS adapter_versions(
     PRIMARY KEY(site_key,version)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS active_adapter ON adapter_versions(site_key) WHERE active=1;
-CREATE TABLE IF NOT EXISTS profile_versions(
-    id TEXT, version INTEGER, body TEXT, state TEXT, created TEXT, active INTEGER DEFAULT 0,
-    PRIMARY KEY(id,version), CHECK(active=0 OR state='confirmed')
+CREATE TABLE IF NOT EXISTS profiles(
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, statement TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, statement_version INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 0,
+    CHECK(active=0 OR length(trim(statement))>0)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS active_profile_by_id ON profile_versions(id) WHERE active=1;
 CREATE TABLE IF NOT EXISTS batches(
     id INTEGER PRIMARY KEY, started TEXT
 );
 CREATE TABLE IF NOT EXISTS batch_profiles(
-    batch_id INTEGER REFERENCES batches, profile_id TEXT, profile_version INTEGER,
-    PRIMARY KEY(batch_id,profile_id),
-    FOREIGN KEY(profile_id,profile_version) REFERENCES profile_versions
+    batch_id INTEGER REFERENCES batches, profile_id TEXT REFERENCES profiles ON DELETE CASCADE,
+    profile_version INTEGER NOT NULL, PRIMARY KEY(batch_id,profile_id)
 );
 CREATE TABLE IF NOT EXISTS runs(
     id INTEGER PRIMARY KEY, batch_id INTEGER REFERENCES batches, scope INTEGER REFERENCES scopes,
@@ -48,16 +48,19 @@ CREATE TABLE IF NOT EXISTS sightings(
     scope INTEGER REFERENCES scopes, job_id INTEGER REFERENCES jobs, cycle INTEGER, missed INTEGER DEFAULT 0,
     PRIMARY KEY(scope,job_id)
 );
-CREATE TABLE IF NOT EXISTS matches(
-    job_id INTEGER PRIMARY KEY REFERENCES jobs, revision INTEGER,
-    batch_id INTEGER REFERENCES batches, result TEXT CHECK(json_valid(result)),
-    FOREIGN KEY(job_id,revision) REFERENCES job_versions
+CREATE TABLE IF NOT EXISTS job_profiles(
+    job_id INTEGER NOT NULL REFERENCES jobs ON DELETE CASCADE,
+    profile_id TEXT NOT NULL REFERENCES profiles ON DELETE CASCADE,
+    relevance INTEGER NOT NULL CHECK(typeof(relevance)='integer' AND relevance BETWEEN 1 AND 100),
+    PRIMARY KEY(job_id,profile_id)
 );
+CREATE INDEX IF NOT EXISTS profile_jobs ON job_profiles(profile_id,relevance DESC,job_id);
 CREATE TABLE IF NOT EXISTS wechat_accounts(
-    id TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 0
+    id TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 0,
+    profile_id TEXT REFERENCES profiles ON DELETE SET NULL
 );
 CREATE TABLE IF NOT EXISTS messages(
-    account_id TEXT NOT NULL,
+    account_id TEXT NOT NULL, profile_id TEXT REFERENCES profiles ON DELETE SET NULL,
     id INTEGER PRIMARY KEY, client_id TEXT UNIQUE, body TEXT, status TEXT, created TEXT,
     attempts INTEGER DEFAULT 0, next_attempt TEXT, receipt TEXT, accepted TEXT
 );
@@ -73,4 +76,13 @@ CREATE INDEX IF NOT EXISTS job_scopes ON sightings(job_id,missed);
 CREATE INDEX IF NOT EXISTS jobs_stage ON jobs(stage);
 CREATE INDEX IF NOT EXISTS account_queue ON messages(account_id,status,next_attempt);
 CREATE INDEX IF NOT EXISTS items_message ON message_items(message_id);
-PRAGMA user_version=3;
+CREATE VIEW IF NOT EXISTS eligible_messages AS
+    SELECT m.id FROM messages m JOIN wechat_accounts a ON a.id=m.account_id AND a.enabled
+    JOIN profiles p ON p.id=a.profile_id AND p.active AND p.id=m.profile_id
+    WHERE EXISTS(SELECT 1 FROM message_items WHERE message_id=m.id)
+    AND NOT EXISTS(
+        SELECT 1 FROM message_items i JOIN jobs j ON j.id=i.job_id JOIN sites s USING(site_key)
+        LEFT JOIN job_profiles x ON x.job_id=j.id AND x.profile_id=m.profile_id
+        WHERE i.message_id=m.id AND (s.blocked OR j.stage='suppressed' OR x.profile_id IS NULL)
+    );
+PRAGMA user_version=4;

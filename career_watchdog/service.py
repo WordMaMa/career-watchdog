@@ -1,6 +1,5 @@
 """编排定时任务和手动任务，避免阻塞管理页面。"""
 
-import json
 import logging
 import threading
 import time
@@ -12,9 +11,8 @@ from . import ai
 from .accounts import Accounts
 from .builder import Builder
 from .delivery import queue
-from .matching import Profile, best_match, union_profile
 from .selection import select_jobs
-from .settings import ModelConfig, ModelList, Settings, save_json, settings_at
+from .settings import ModelList, Settings, save_json, settings_at
 from .sources import (
     BUILTINS,
     Restricted,
@@ -53,15 +51,6 @@ class Service:
         self.checks: dict[int, tuple[threading.Event, dict]] = {}
         self.slots = threading.BoundedSemaphore(3)
         self.probes: dict[int, dict] = {}
-        self.consent_path = root / "data/profile-consent.json"
-        self.consent = ""
-        if self.consent_path.is_file():
-            try:
-                saved = json.loads(self.consent_path.read_bytes())
-                if isinstance(saved, dict) and saved.get("target") == self.profile_target():
-                    self.consent = saved["target"]
-            except (ValueError, OSError):
-                LOG.warning("画像授权文件不可用，请重新勾选")
         self.lock = threading.RLock()
         self.process_lock = threading.Lock()
         self.next_run = self.next_slot()
@@ -70,45 +59,9 @@ class Service:
         interval = self.settings.interval_minutes * 60
         return (int(time.time()) // interval + 1) * interval
 
-    def profile_target(self, settings: Settings | None = None) -> str:
-        """授权只匹配已启用的画像模型及其地址，调整先后顺序不影响授权。"""
-        return digest(
-            sorted(
-                (m.base_url.rstrip("/"), m.name)
-                for m in ai.candidates((settings or self.settings).models, "profile")
-            )
-        )
-
-    def profile_access(self) -> dict:
-        """返回当前可接收画像的模型和本机记住的授权状态。"""
-        with self.lock:
-            target = self.profile_target()
-            return dict(target=target, allowed=self.consent == target)
-
-    def authorize(self, target: str, allowed: bool) -> dict:
-        """仅在用户主动勾选或取消时更新本机授权。"""
-        with self.lock:
-            if target != self.profile_target():
-                raise ValueError("画像模型已更改，请刷新后确认")
-            value = target if allowed else ""
-            save_json(self.consent_path, {"target": value})
-            self.consent = value
-            return self.profile_access()
-
-    def profile_models(self, target: str) -> list[ModelConfig]:
-        """在请求开始前复核授权，固定本轮允许接收资料的模型。"""
-        with self.lock:
-            if not self.consent or self.consent != target or target != self.profile_target():
-                raise ValueError("请先勾选画像助手授权，模型变更后需重新确认")
-            return ai.candidates(self.settings.models, "profile")
-
     def configure(self, settings: Settings, *, persist: bool = True) -> None:
-        """原子写入配置，变更画像接收方时撤销之前的授权。"""
+        """原子更新配置，修改模型时清除旧探测结果。"""
         with self.lock:
-            new_target = self.profile_target(settings)
-            if self.consent and self.consent != new_target:
-                save_json(self.consent_path, {"target": ""})
-                self.consent = ""
             if persist:
                 save_json(self.root / "config/local.json", settings.model_dump())
             if settings.models != self.settings.models:
@@ -182,7 +135,6 @@ class Service:
             tasks=self.recent_tasks(),
             progress=self.progress(),
             probes=self.probes.copy(),
-            profile_access=self.profile_access(),
             next_run=datetime.fromtimestamp(self.next_run, UTC).isoformat(),
             channel=self.channel.status(),
             settings=self.settings.model_dump(),
@@ -261,12 +213,14 @@ class Service:
         if not sites:
             raise ValueError("没有可同步的来源，请确认版本、屏蔽和暂停状态")
         batch = self.store.batch()
-        union = union_profile([p for _, _, p in self.store.targets(batch)])
+        targets = self.store.targets(batch)
+        if targets and not ai.candidates(self.settings.models, "discovery"):
+            raise ValueError("请先在通知与设置中启用岗位探索模型")
         tasks = []
         for site in sites:
 
             def check_site(entry: dict = site) -> dict:
-                return self.sync(entry, batch, manual, union)
+                return self.sync(entry, batch, manual, targets)
 
             try:
                 tasks.append(
@@ -284,7 +238,7 @@ class Service:
             raise ValueError("所选来源正在运行任务")
         return tasks
 
-    def sync(self, site: dict, batch: int, manual: bool, union: Profile | None) -> dict:
+    def sync(self, site: dict, batch: int, manual: bool, targets: dict[str, str]) -> dict:
         """在受限并发内读取岗位，整轮完成后一次写入，终止时丢弃未提交结果。"""
         rules = Rules.model_validate(site["rules"])
         if digest(site["rules"]) != site["digest"]:
@@ -324,19 +278,20 @@ class Service:
 
             progress(message="正在打开官网")
             with browser_page(site, alive) as page:
-                jobs, pages, total, limited = select_jobs(
+                jobs, pages, total, limited, links = select_jobs(
                     page,
                     site,
                     rules,
-                    union,
+                    targets,
                     self.settings,
                     checkpoint,
                     progress,
                     lambda identity: self.store.known(site["site_key"], identity),
+                    self.store.linked_titles(site["site_key"]) if targets else set(),
                 )
             with self.lock:
                 checkpoint()
-                self.store.page(site, run, jobs, pages, total, True, limited)
+                self.store.page(site, run, jobs, pages, total, True, limited, links)
                 task.update(saved=True, message="岗位已保存")
             return {"note": f"已同步 {len(jobs)} 个岗位，共读取 {pages} 页列表"}
         except Exception as exc:
@@ -358,15 +313,6 @@ class Service:
 
     def process(self) -> None:
         with self.process_lock:
-            snapshots = {}
-            for item in self.store.waiting():
-                batch = item["batch"]
-                if batch not in snapshots:
-                    snapshots[batch] = self.store.targets(batch)
-                job = json.loads(item["payload"])
-                result = best_match(job, snapshots[batch], self.settings)
-                result["analysis"] = ai.analyze(self.settings.models, job, result)
-                self.store.matched(item, result)
             queue(self.store, self.settings)
 
     def start(self) -> None:

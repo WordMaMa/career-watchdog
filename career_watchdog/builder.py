@@ -211,7 +211,7 @@ class Builder:
                 "adapter",
                 "只生成 CSS 选择器 JSON，字段如下 "
                 + ", ".join(Rules.model_fields)
-                + "。cards 定位岗位卡片，title、link、location 等相对卡片，link 必须为详情 a 标签，卡片本身是 a 时留空。next_page 为下一页按钮。id_query 为详情编号查询参数名，否则 path_index 为整数路径下标。requirements 与 responsibilities 定位详情正文。禁止任何脚本。",
+                + "。cards 定位岗位卡片，title、link、location 等相对卡片，link 必须为详情 a 标签，卡片本身是 a 时留空。published_at 为发布时间，updated_at 为更新时间，无对应字段则留空。next_page 为下一页按钮。id_query 为详情编号查询参数名，否则 path_index 为整数路径下标。requirements 与 responsibilities 定位详情正文。禁止任何脚本。",
                 dict(
                     url=site["url"],
                     focus=redact(focus),

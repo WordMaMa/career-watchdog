@@ -3,17 +3,26 @@ import json
 import pytest
 
 from career_watchdog.delivery import deliver
-from career_watchdog.matching import Profile
 from career_watchdog.normalize import Listing, normalize
+from career_watchdog.settings import Profile
 from career_watchdog.storage import Store
 
 
-def insert(store, scope, ids, batch=None, final=True, title="工程师"):
+def profile(store, name, accounts=(), active=True):
+    return store.save_profile(
+        Profile(name=name, statement=name), None, None, active, list(accounts)
+    )["id"]
+
+
+def insert(store, scope, ids, batch=None, final=True, title="工程师", links=None):
     site = store.scope(scope)
     if not site["enabled"]:
         store.toggle(scope, None, True)
         site = store.scope(scope)
-    run = store.begin_run(site, batch or store.batch())
+    batch = batch or store.batch()
+    run = store.begin_run(site, batch)
+    if links is None:
+        links = {str(i): {pid: 80 for pid in store.targets(batch)} for i in ids}
     records = [
         normalize(
             site,
@@ -27,7 +36,15 @@ def insert(store, scope, ids, batch=None, final=True, title="工程师"):
         )
         for i in ids
     ]
-    store.page(site, run, records, site["cursor"], site["cursor"] if final else None, final)
+    store.page(
+        site,
+        run,
+        records,
+        site["cursor"],
+        site["cursor"] if final else None,
+        final,
+        associations=links,
+    )
     return run
 
 
@@ -36,6 +53,8 @@ def test_silent_baseline_and_durable_dedupe(service, tmp_path):
     st.save_account("first", "模拟接收人甲", True)
     st.save_account("second", "模拟接收人乙", True)
     st.save_account("muted", "暂停接收", False)
+    st.save_account("unbound", "未绑定", True)
+    profile(st, "研发", ["first", "second", "muted"])
     insert(st, 1, [1, 2], final=False)
     assert st.scope(1)["cursor"] == 2
     st = Store(tmp_path)
@@ -61,32 +80,69 @@ def test_silent_baseline_and_durable_dedupe(service, tmp_path):
     assert st.read("PRAGMA foreign_key_check") == []
 
 
-def test_profile_snapshot_and_erasure(service):
+def test_profiles_and_routing(service):
     st = service.store
-    st.save_account("offline", "模拟接收人", True)
+    for name in ["a", "b", "paused", "unbound"]:
+        st.save_account(name, name, True)
+    a = profile(st, "研发", ["a"])
+    b = profile(st, "设计", ["b"])
+    c = profile(st, "已停用", ["paused"], False)
     insert(st, 1, [1])
-    a = st.save_profile(Profile(name="广州", locations=["广州"]), None, None, True)
+    insert(
+        st,
+        1,
+        [2, 3, 4, 5],
+        links={"2": {a: 96, b: 74, c: 100}, "3": {b: 60}, "4": {a: 0, c: 90}, "5": {a: 2}},
+    )
+    service.process()
+    rows = st.read("SELECT * FROM messages ORDER BY account_id")
+    assert [r["account_id"] for r in rows] == ["a", "b"]
+    assert (
+        "/jobs/2" in rows[0]["body"]
+        and "/jobs/5" in rows[0]["body"]
+        and "/jobs/3" not in rows[0]["body"]
+    )
+    assert (
+        "/jobs/2" in rows[1]["body"]
+        and "/jobs/3" in rows[1]["body"]
+        and "/jobs/5" not in rows[1]["body"]
+    )
+    assert all("/jobs/4" not in row["body"] for row in rows)
+    assert [p["id"] for p in st.jobs(job_id=2)[0]["profiles"]] == [c, a, b]
+    st.activate([a], False)
+    assert st.claim("a", True) is None
+    st.activate([a], True)
+    assert st.claim("a", True) is None
+    st.erase(a)
+    assert st.claim("b", True)["body"] == rows[1]["body"]
+    assert {r["id"]: r["profile_id"] for r in st.accounts()}["a"] is None
+    assert st.read("PRAGMA foreign_key_check") == []
+
+
+def test_pending_reassignment_and_late_model(service):
+    st = service.store
+    st.save_account("wx", "甲", True)
+    a = profile(st, "甲", ["wx"])
+    insert(st, 1, [1])
     batch = st.batch()
-    b = st.save_profile(Profile(name="上海", locations=["上海"]), None, None, True)
     insert(st, 1, [2], batch)
     service.process()
-    assert st.jobs()[0]["result"]["score"] == 100
-    assert st.jobs()[0]["result"]["profile"] == "广州"
-    assert len(st.targets()) == 2
-    st.activate(a["id"], a["version"], False)
-    insert(st, 1, [3])
+    st.save_profile(Profile(name="新方向", statement="产品"), a, 1, True, [])
+    b = profile(st, "乙", ["wx"])
+    assert st.claim("wx", True) is None
+    insert(st, 1, [3], batch, links={"3": {a: 100, b: 100}})
     service.process()
-    assert st.jobs()[0]["result"]["score"] == 0
-    st.erase(a["id"])
-    assert st.profiles()[0]["id"] == b["id"]
-    assert st.read("SELECT body FROM messages WHERE status='cancelled'") == [{"body": ""}]
-    assert len(st.read("SELECT * FROM message_items")) == 2
-    assert st.read("PRAGMA integrity_check") == [{"integrity_check": "ok"}]
+    assert not st.jobs(job_id=3)[0]["profiles"]
+    assert st.claim("wx", True) is None
+    insert(st, 1, [4])
+    service.process()
+    assert st.claim("wx", True)["profile_id"] == b
 
 
 def test_block_cancels_old_work_and_rebuilds_digest(service):
     st = service.store
     st.save_account("offline", "模拟接收人", True)
+    profile(st, "研发", ["offline"])
     for i in (1, 2):
         insert(st, i, [1])
     batch = st.batch()
@@ -114,6 +170,7 @@ def test_block_cancels_old_work_and_rebuilds_digest(service):
 def test_delivery_ambiguous_and_recovery(service, tmp_path):
     st = service.store
     st.save_account("offline", "模拟接收人", True)
+    profile(st, "研发", ["offline"])
     insert(st, 1, [1])
     insert(st, 1, [2])
     service.process()
@@ -156,19 +213,76 @@ def test_disappearance_requires_two_complete_cycles(service):
     )
 
 
-def test_independent_scores_rank_before_paging(service):
+def test_many_profiles_and_paging(service):
     st = service.store
-    a = st.save_profile(Profile(name="开发", roles=["开发"]), None, None, True)
-    b = st.save_profile(Profile(name="设计", roles=["设计"]), None, None, True)
-    insert(st, 1, [1], title="软件开发")
-    insert(st, 1, list(range(2, 26)), title="平面设计")
+    ids = [profile(st, name) for name in ("后端", "设计", "研发", "平台")]
+    links = {str(i): {ids[0]: i, ids[1]: 60, ids[2]: 90, ids[3]: 50} for i in range(1, 26)}
+    insert(st, 1, range(1, 26), links=links)
+    selected = st.scoped_jobs(1, "", ids[0], 10, 10, False)
+    assert selected["total"] == 25 and len(selected["jobs"]) == 10
+    job = selected["jobs"][0]
+    assert job["external_id"] == "15"
+    assert [p["relevance"] for p in job["profiles"]] == [90, 60, 50, 15]
+    assert not st.scoped_jobs(2, "", ids[1], 0, 5, False)["total"]
+    insert(st, 1, [15], links={"15": {ids[1]: 98}})
+    assert st.scoped_jobs(1, "", ids[0], 0, 20, False)["total"] == 24
+    assert st.scoped_jobs(1, "", ids[1], 0, 20, False)["jobs"][0]["external_id"] == "15"
+    assert st.read("PRAGMA foreign_key_check") == []
+
+
+def test_upgrade_backup_and_reopen(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "data/jobs.sqlite3"
+    path.parent.mkdir()
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE profile_versions(id TEXT, version INTEGER, body TEXT, state TEXT);
+            INSERT INTO profile_versions VALUES('a',1,'{"name":"旧"}','confirmed');
+            INSERT INTO profile_versions VALUES('a',2,'{"name":"新","extra":"旧字段"}','confirmed');
+            INSERT INTO profile_versions VALUES('b',1,NULL,'erased');
+            CREATE TABLE wechat_accounts(id TEXT PRIMARY KEY,label TEXT,enabled INTEGER);
+            INSERT INTO wechat_accounts VALUES('wx','账号',1);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY,account_id TEXT,status TEXT,body TEXT,next_attempt TEXT);
+            INSERT INTO messages VALUES(1,'wx','pending','内容',NULL);
+            CREATE TABLE jobs(id INTEGER PRIMARY KEY,stage TEXT);
+            PRAGMA user_version=3;
+        """)
+    st = Store(tmp_path)
+    assert st.profiles() == [
+        {
+            "id": "a",
+            "active": 0,
+            "version": 1,
+            "accounts": [],
+            "body": {"name": "新", "statement": ""},
+        }
+    ]
+    assert st.accounts()[0]["profile_id"] is None
+    assert st.read("SELECT status FROM messages")[0]["status"] == "cancelled"
+    with pytest.raises(ValueError):
+        st.activate(["a"])
+    assert not st.targets(st.batch())
+    st.save_profile(Profile(name="新", statement="产品"), "a", 1, True, ["wx"])
+    assert Store(tmp_path).targets(st.batch()) == {"a": "产品"}
+    backups = list(path.parent.glob("jobs-before-*.sqlite3"))
+    assert len(backups) == 1
+    with sqlite3.connect(backups[0]) as original:
+        assert original.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert original.execute("SELECT count(*) FROM profile_versions").fetchone()[0] == 3
+
+
+def test_change_activation_before_save_does_not_drop_links(service):
+    st = service.store
+    st.save_account("wx", "测试", True)
+    pid = profile(st, "后端", ["wx"])
+    insert(st, 1, [1])
+    batch = st.batch()
+    st.activate([pid], False)
+    insert(st, 1, [2], batch)
     service.process()
-    assert len(st.targets()) == 2
-    assert st.jobs()[0]["result"]["profile"] == "设计"
-    selected = st.ranked(1, service.settings, "", 0, a["id"], 1, 0, False)
-    assert selected["total"] == 1 and selected["jobs"][0]["external_id"] == "1"
-    assert selected["jobs"][0]["result"]["score"] == 100
-    assert st.ranked(1, service.settings, "", 0, b["id"], 1, 20, False)["total"] == 24
-    assert st.ranked(2, service.settings, "", 0, None, None, 0, False)["total"] == 0
-    st.save_profile(Profile(name="测试"), a["id"], 1, True)
-    assert sorted((pid, v) for pid, v, _ in st.targets()) == sorted([(a["id"], 2), (b["id"], 1)])
+    assert st.jobs()[0]["profiles"][0]["id"] == pid
+    assert not st.read("SELECT id FROM messages")
+    st.activate([pid])
+    service.process()
+    assert st.claim("wx", True) is None

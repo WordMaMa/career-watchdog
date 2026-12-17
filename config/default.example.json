@@ -1,8 +1,6 @@
 {
   "interval_minutes": 60,
   "site_budget_minutes": 50,
-  "solo_min_score": 80,
-  "digest_min_score": 0,
   "digest_max_jobs": 5,
   "text_budget_chars": 1200,
   "models": []

@@ -24,38 +24,45 @@ def test_keys_and_fallback(monkeypatch):
         return httpx.Response(
             200,
             request=httpx.Request("POST", url),
-            json={"choices": [{"message": {"content": json.dumps({"profile": {"name": "研发"}})}}]},
+            json={"choices": [{"message": {"content": json.dumps({"links": [], "more": False})}}]},
         )
 
     monkeypatch.setattr(ai.httpx, "post", reply)
     models = [
         ModelConfig(name="停用"),
-        ModelConfig(name="其他用途", enabled=True, purposes=["analysis"]),
+        ModelConfig(name="其他用途", enabled=True, purposes=["adapter"]),
         ModelConfig(name="首选", enabled=True, api_key_env=first),
         ModelConfig(name="备选", enabled=True, api_key_env=second),
         ModelConfig(name="未访问", enabled=True),
     ]
-    assert ai.draft(models, "研发", True)["profile"] == {"name": "研发"}
+    assert ai.ask(models, "discovery", "", {})["links"] == []
     assert [name for name, _ in calls] == ["首选", "备选"]
     assert calls[0][1] != calls[1][1] and all(value for _, value in calls)
 
 
-def test_invalid_replies_and_exhaustion(monkeypatch):
-    models = [
-        ModelConfig(name=name, enabled=True, purposes=["profile", "adapter", "analysis"])
-        for name in ["甲", "乙"]
-    ]
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"job": 1, "profile": 1, "relevance": 101},
+        {"job": 1, "profile": 1, "relevance": -1},
+        {"job": 1, "profile": 1, "relevance": True},
+        {"job": 2, "profile": 1, "relevance": 99},
+        {"job": 1, "profile": 2, "relevance": 99},
+        {"job": 1, "profile": 1, "relevance": 99, "url": "https://example.org"},
+    ],
+)
+def test_invalid_replies_and_exhaustion(monkeypatch, invalid):
+    models = [ModelConfig(name=name, enabled=True) for name in ["甲", "乙"]]
     calls = []
 
-    def invalid(model, *args):
+    def reply(model, *args):
         calls.append(model.name)
-        return {"profile": {"locations": "城市"}}
+        return {"links": [invalid], "more": True}
 
-    monkeypatch.setattr(ai, "_complete", invalid)
-    for purpose in ("profile", "adapter", "analysis"):
-        with pytest.raises(ValueError, match="已尝试"):
-            ai.ask(models, purpose, "", {}, True)
-    assert calls == ["甲", "乙"] * 3
+    monkeypatch.setattr(ai, "_complete", reply)
+    with pytest.raises(ValueError, match="已尝试"):
+        ai.ask(models, "discovery", "", {"jobs": [{}], "statements": ["研发"]})
+    assert calls == ["甲", "乙"]
 
 
 def test_local_migration(tmp_path):
@@ -78,7 +85,7 @@ def test_local_migration(tmp_path):
     config = settings_at(tmp_path)
     assert config.interval_minutes == 30
     assert config.models[0].api_key_env == "CAREER_WATCHDOG_API_KEY"
-    assert config.models[0].purposes == ["profile", "adapter"]
+    assert config.models[0].purposes == ["discovery", "adapter"]
     assert settings_at(tmp_path) == config
 
     # 手工填写的新列表优先，不能由旧的单模型配置覆盖。
@@ -88,3 +95,26 @@ def test_local_migration(tmp_path):
     )
     assert [m.name for m in settings_at(tmp_path).models] == ["second"]
     assert "model" not in json.loads(path.read_bytes())
+
+
+def test_upgrade_model_purposes(tmp_path):
+    path = tmp_path / "config/local.json"
+    path.parent.mkdir()
+    path.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"name": "a", "enabled": True, "purposes": ["analysis"]},
+                    {"name": "b", "enabled": True, "purposes": ["profile", "adapter", "analysis"]},
+                ],
+                "digest_min_score": 5,
+                "solo_min_score": 80,
+            }
+        ),
+        encoding="utf8",
+    )
+    settings = settings_at(tmp_path)
+    assert not settings.models[0].enabled
+    assert settings.models[1].purposes == ["discovery", "adapter"]
+    assert settings_at(tmp_path) == settings
+    assert "solo_min_score" not in json.loads(path.read_bytes())

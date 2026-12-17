@@ -12,12 +12,19 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ROOT = Path(__file__).resolve().parents[1]
-Purpose = Literal["profile", "adapter", "analysis"]
+Purpose = Literal["discovery", "adapter"]
 LOCAL = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, str_max_length=50000)
+
+
+class Profile(Input):
+    """仅保存用户指定的名称和求职宣言。"""
+
+    name: str = Field(min_length=1, max_length=60)
+    statement: str = Field(min_length=1, max_length=2000)
 
 
 class ModelConfig(Input):
@@ -28,7 +35,7 @@ class ModelConfig(Input):
         default="", max_length=128, pattern=r"^(?:CAREER_WATCHDOG_(?:[A-Z0-9_]+_)?API_KEY)?$"
     )
     timeout_seconds: int = Field(default=45, ge=3, le=180)
-    purposes: list[Purpose] = ["profile"]
+    purposes: list[Purpose] = Field(default_factory=lambda: ["discovery"])
 
     @property
     def remote(self) -> bool:
@@ -71,16 +78,8 @@ class Settings(ModelList):
     models: list[ModelConfig] = Field(default_factory=list, max_length=32)
     interval_minutes: int = Field(default=60, ge=1, le=10080)
     site_budget_minutes: int = Field(default=50, ge=1, le=1440)
-    solo_min_score: int = Field(default=80, ge=0, le=100)
-    digest_min_score: int = Field(default=0, ge=0, le=100)
     digest_max_jobs: int = Field(default=5, ge=1, le=20)
     text_budget_chars: int = Field(default=1200, ge=400, le=4000)
-
-    @model_validator(mode="after")
-    def thresholds(self) -> Self:
-        if self.digest_min_score > self.solo_min_score:
-            raise ValueError("汇总底线不能高于单发门槛")
-        return self
 
 
 def save_json(path: Path, data: dict) -> None:
@@ -98,25 +97,39 @@ def settings_at(root: Path) -> Settings:
         defaults = ROOT / "config/default.example.json"
         save_json(path, Settings.model_validate_json(defaults.read_bytes()).model_dump())
     data = json.loads(path.read_bytes())
-    if "model" not in data:
-        return Settings.model_validate(data)
-
-    # 旧配置只将原密钥绑定至原接口，画像用途仍需在编辑器主动授权。
-    previous = data.pop("model")
-    if "models" not in data:
+    if not isinstance(data, dict):
+        raise ValueError("本地配置应为对象")
+    original = data.copy()
+    previous = data.pop("model", None)
+    if previous and "models" not in data:
+        remote = urlsplit(previous.get("base_url", "")).hostname not in LOCAL
         purposes = previous.pop("remote_purposes", [])
-        if urlsplit(previous.get("base_url", "")).hostname in LOCAL:
-            purposes = ["profile", "adapter", "analysis"]
-        previous["purposes"] = list(dict.fromkeys(["profile", *purposes]))
-        previous["api_key_env"] = (
-            "CAREER_WATCHDOG_API_KEY"
-            if urlsplit(previous.get("base_url", "")).hostname not in LOCAL
-            else ""
-        )
+        if not remote:
+            purposes = ["adapter"]
+        previous["purposes"] = ["profile", *purposes]
+        previous["api_key_env"] = "CAREER_WATCHDOG_API_KEY" if remote else ""
         data["models"] = [previous] if previous.get("name") else []
+    for key in ("solo_min_score", "digest_min_score"):
+        data.pop(key, None)
+    # 仅允许原画像用途迁移到岗位探索，原来只做摘要的接口不能自动接收宣言。
+    if isinstance(data.get("models"), list):
+        data["models"] = [_upgrade_model(m) for m in data["models"]]
     settings = Settings.model_validate(data)
-    save_json(path, settings.model_dump())
+    if data != original:
+        save_json(path, settings.model_dump())
     return settings
+
+
+def _upgrade_model(model: dict) -> dict:
+    if not isinstance(model, dict) or not isinstance(model.get("purposes"), list):
+        return model
+    uses = model["purposes"]
+    if "profile" not in uses and "analysis" not in uses:
+        return model
+    values = ["discovery" if p == "profile" else p for p in uses if p != "analysis"]
+    if not values:
+        return {**model, "enabled": False, "purposes": ["discovery"]}
+    return {**model, "purposes": list(dict.fromkeys(values))}
 
 
 def setup_logs(root: Path) -> None:
