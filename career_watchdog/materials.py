@@ -15,7 +15,7 @@ LIMIT = 10 * 1024 * 1024
 
 
 def extract(raw: bytes, ext: str) -> str:
-    if ext == "txt":
+    if ext.lower() in {"txt", "md", "markdown"}:
         try:
             return raw.decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -78,6 +78,8 @@ def ocr(image) -> str:
 def preview(root: Path, raw: bytes, ext: str) -> str:
     if not 0 < len(raw) <= LIMIT or ext.lower() not in {
         "txt",
+        "md",
+        "markdown",
         "docx",
         "doc",
         "pdf",
@@ -86,7 +88,7 @@ def preview(root: Path, raw: bytes, ext: str) -> str:
         "jpg",
         "webp",
     }:
-        raise ValueError("请选择 10 MB 以内的 PDF、Word、图片或 TXT 文件")
+        raise ValueError("请选择有效的 PDF、Word、图片、Markdown 或 TXT 文件")
     env = {
         k: v
         for k, v in os.environ.items()

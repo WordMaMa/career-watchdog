@@ -19,7 +19,7 @@ from .auth import COOKIE, LIFETIME, Auth, Credentials
 from .matching import Profile, display_match, evaluate
 from .materials import LIMIT, preview
 from .service import Service, error_message
-from .settings import ROOT, Input, Settings
+from .settings import ROOT, Input, ModelList, Settings
 from .sources import Rules
 from .storage import new_id, now
 
@@ -50,9 +50,12 @@ class Turn(Input):
     current: Profile | None = None
     history: list[Message] = Field(default_factory=list, max_length=12)
     text: str = Field(min_length=1, max_length=45000)
-    reviewed: bool
-    remote_confirmed: bool = False
     target: str
+
+
+class Consent(Input):
+    target: str
+    allowed: bool = Field(strict=True)
 
 
 class SiteChange(Input):
@@ -203,14 +206,31 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
         service.configure(settings)
         return {"saved": True}
 
+    @app.get("/api/models")
+    def models() -> dict:
+        return {"models": service.settings.models}
+
+    @app.put("/api/models")
+    def update_models(config: ModelList) -> dict:
+        service.update_models(config)
+        return {"models": service.settings.models}
+
+    @app.post("/api/settings/reload")
+    def reload_settings() -> dict:
+        service.reload_settings()
+        return {"ok": True}
+
     @app.post("/api/model/test")
-    def test_model():
-        return service.probe()
+    def test_model(index: int | None = None) -> dict:
+        return service.probe(index)
+
+    @app.put("/api/profiles/consent")
+    def consent(data: Consent) -> dict:
+        return service.authorize(data.target, data.allowed)
 
     @app.post("/api/materials/preview")
-    async def material(request: Request, ext: str, consent: bool = False):
-        if not consent:
-            raise ValueError("请先确认材料已经脱敏")
+    async def material(request: Request, ext: str, target: str = ""):
+        service.profile_models(target)
         data = bytearray()
         async for chunk in request.stream():
             if len(data) + len(chunk) > LIMIT:
@@ -221,13 +241,10 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
 
     @app.post("/api/profiles/draft")
     def generate(turn: Turn):
-        model = service.settings.model
-        if not turn.reviewed or turn.target != model.base_url + " · " + model.name:
-            raise ValueError("请复核脱敏内容和当前服务地址")
         return ai.draft(
-            model,
+            service.profile_models(turn.target),
             turn.text,
-            turn.remote_confirmed,
+            True,
             turn.current,
             [m.model_dump() for m in turn.history],
         )
@@ -306,8 +323,9 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
 
     @app.post("/api/adapter-tasks", status_code=202)
     def build(data: Build):
-        if not service.settings.model.enabled:
-            raise ValueError("请先配置模型")
+        models = ai.candidates(service.settings.models, "adapter")
+        if not models:
+            raise ValueError("请先启用允许生成来源规则的模型")
         scope = data.scope or service.builder.add(
             data.company or urlsplit(data.url).hostname or "", data.url, data.focus
         )
@@ -316,7 +334,7 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
             "task_id": service.submit(
                 site["company"] + " · 生成与验证",
                 site["site_key"],
-                lambda: service.builder.generate(scope, data.focus, service.settings.model),
+                lambda: service.builder.generate(scope, data.focus, models),
             )
         }
 

@@ -51,11 +51,22 @@ def test_api_boundary_and_profile(client):
     assert client.get("/docs").status_code == 404
 
 
+def authorize(client, allowed: bool = True) -> str:
+    """模拟用户主动授予或撤销当前画像模型的权限。"""
+    state = client.get("/api/status").json()
+    client.headers["x-career-watchdog-token"] = state["token"]
+    target = state["profile_access"]["target"]
+    result = client.put("/api/profiles/consent", json={"target": target, "allowed": allowed})
+    assert result.json()["allowed"] == allowed
+    return target
+
+
 def test_redaction_and_local_material(client):
     client.headers["x-career-watchdog-token"] = client.get("/api/status").json()["token"]
     body = "求职者 13812345678 a@example.com".encode()
     assert client.post("/api/materials/preview?ext=txt", content=body).status_code == 400
-    res = client.post("/api/materials/preview?ext=txt&consent=true", content=body)
+    target = authorize(client)
+    res = client.post("/api/materials/preview?ext=txt&target=" + target, content=body)
     assert res.json()["text"].count("[已遮盖]") == 2
     doc = Document()
     doc.add_paragraph("SQL")
@@ -89,7 +100,7 @@ def test_model_boundaries(monkeypatch):
 
     monkeypatch.setattr(ai.httpx, "post", reply)
     conf = ModelConfig(
-        name="m", enabled=True, base_url="https://example.org/v1", remote_purposes=["profile"]
+        name="m", enabled=True, base_url="https://example.org/v1", purposes=["profile"]
     )
     with pytest.raises(ValueError):
         ai.draft(conf, "开发", False)
@@ -117,7 +128,7 @@ def test_generated_versions_are_gated(service, monkeypatch, tmp_path):
         "ask",
         lambda *a: {"cards": ".item", "title": "h2", "link": "a", "requirements": "p"},
     )
-    model = ModelConfig(enabled=True, name="test")
+    model = ModelConfig(enabled=True, name="test", purposes=["adapter"])
     key = service.store.scope(scope)["site_key"]
 
     def fail(*args):
@@ -184,7 +195,7 @@ def test_chat_and_probe(client, monkeypatch):
     state = client.get("/api/status").json()
     client.headers["x-career-watchdog-token"] = state["token"]
     conf = state["settings"]
-    conf["model"].update(name="model", enabled=True)
+    conf["models"] = [{"name": "model", "enabled": True}]
     assert client.put("/api/settings", json=conf).is_success
     calls = []
 
@@ -199,14 +210,13 @@ def test_chat_and_probe(client, monkeypatch):
 
     monkeypatch.setattr(ai, "_complete", reply)
     assert client.post("/api/model/test").json()["ok"]
-    assert client.get("/api/status").json()["model_state"]["name"] == "model"
+    assert client.get("/api/status").json()["probes"]["0"]["name"] == "model"
     assert calls == [{"message": "hello"}]
     turn = {
         "text": "深圳",
         "history": [{"role": "assistant", "content": "想在哪工作？"}],
         "current": {"name": "后端", "roles": ["开发"]},
-        "reviewed": True,
-        "target": conf["model"]["base_url"] + " · model",
+        "target": authorize(client),
     }
     assert client.post("/api/profiles/draft", json=turn).json()["profile"] == {
         "locations": ["深圳"]
@@ -216,9 +226,9 @@ def test_chat_and_probe(client, monkeypatch):
     turn["current"]["name"] = "13812345678"
     assert client.post("/api/profiles/draft", json=turn).status_code == 400
     assert len(calls) == 2
-    conf["model"]["enabled"] = False
+    conf["models"][0]["enabled"] = False
     client.put("/api/settings", json=conf)
-    assert client.get("/api/status").json()["model_state"] is None
+    assert not client.get("/api/status").json()["probes"]
     assert not client.post("/api/model/test").json()["ok"]
 
 
@@ -237,3 +247,60 @@ def test_limits_and_activation(client):
     client.post("/api/profiles/activate", json={**b, "active": False})
     active = [p["id"] for p in client.get("/api/status").json()["profiles"] if p["active"]]
     assert active == [a["id"]]
+
+
+def test_markdown_consent_and_revocation(client, tmp_path):
+    from career_watchdog.service import Service
+
+    target = authorize(client)
+    preview = "/api/materials/preview?ext=MD&target=" + target
+    raw = "# 研发经历\n- SQL\n- a@example.org\n[链接](https://example.org)".encode("utf-8-sig")
+    value = client.post(preview, content=raw).json()["text"]
+    assert value.startswith("# 研发经历") and value.count("[已遮盖]") == 2
+    assert extract("岗位".encode("gb18030"), "markdown") == "岗位"
+    assert Service(tmp_path).profile_access()["allowed"]
+    authorize(client, False)
+    assert client.post(preview, content=raw).status_code == 400
+    assert not Service(tmp_path).profile_access()["allowed"]
+
+
+def test_model_list_and_consent(client, monkeypatch, tmp_path):
+    import json
+
+    authorize(client)
+    one = {"name": "a", "enabled": True, "base_url": "https://one.example.org/v1"}
+    two = dict(one, name="b", base_url="https://two.example.org/v1")
+    response = client.put("/api/models", json={"models": [one, two]})
+    assert response.is_success
+    assert not client.get("/api/status").json()["profile_access"]["allowed"]
+    target = authorize(client)
+    assert client.put("/api/models", json={"models": [two, one]}).is_success
+    assert client.get("/api/status").json()["profile_access"]["allowed"]
+    attempts = []
+
+    def reply(model, instruction, payload):
+        attempts.append(model.name)
+        if model.name == "b":
+            raise ValueError("模拟超时")
+        return {"profile": {"name": "测试"}, "ok": True}
+
+    monkeypatch.setattr(ai, "_complete", reply)
+    data = {"target": target, "text": "研发"}
+    assert client.post("/api/profiles/draft", json=data).is_success
+    assert attempts == ["b", "a"]
+    assert client.post("/api/model/test").json()["index"] == 1
+    assert client.post("/api/model/test?index=0").json()["ok"] is False
+    assert client.put("/api/models", json={"models": [one, one]}).status_code == 422
+    assert (
+        client.put("/api/models", json={"models": [dict(one, api_key_env="PATH")]}).status_code
+        == 422
+    )
+    config = tmp_path / "config/local.json"
+    assert json.loads(config.read_text(encoding="utf8"))["models"][0]["name"] == "b"
+    config.write_text("{", encoding="utf8")
+    assert client.post("/api/settings/reload").status_code == 400
+    assert len(client.get("/api/models").json()["models"]) == 2
+    config.write_text(json.dumps({"models": [one]}), encoding="utf8")
+    assert client.post("/api/settings/reload").is_success
+    assert client.post("/api/profiles/draft", json=data).status_code == 400
+    assert not client.get("/api/status").json()["profile_access"]["allowed"]

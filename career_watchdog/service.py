@@ -14,7 +14,7 @@ from .builder import Builder
 from .delivery import queue
 from .matching import Profile, best_match, union_profile
 from .selection import select_jobs
-from .settings import Settings, save_json, settings_at
+from .settings import ModelConfig, ModelList, Settings, save_json, settings_at
 from .sources import (
     BUILTINS,
     Restricted,
@@ -52,7 +52,16 @@ class Service:
         self.tasks = {}
         self.checks: dict[int, tuple[threading.Event, dict]] = {}
         self.slots = threading.BoundedSemaphore(3)
-        self.model_state: dict | None = None
+        self.probes: dict[int, dict] = {}
+        self.consent_path = root / "data/profile-consent.json"
+        self.consent = ""
+        if self.consent_path.is_file():
+            try:
+                saved = json.loads(self.consent_path.read_bytes())
+                if isinstance(saved, dict) and saved.get("target") == self.profile_target():
+                    self.consent = saved["target"]
+            except (ValueError, OSError):
+                LOG.warning("画像授权文件不可用，请重新勾选")
         self.lock = threading.RLock()
         self.process_lock = threading.Lock()
         self.next_run = self.next_slot()
@@ -61,36 +70,98 @@ class Service:
         interval = self.settings.interval_minutes * 60
         return (int(time.time()) // interval + 1) * interval
 
-    def configure(self, settings: Settings) -> None:
+    def profile_target(self, settings: Settings | None = None) -> str:
+        """授权只匹配已启用的画像模型及其地址，调整先后顺序不影响授权。"""
+        return digest(
+            sorted(
+                (m.base_url.rstrip("/"), m.name)
+                for m in ai.candidates((settings or self.settings).models, "profile")
+            )
+        )
+
+    def profile_access(self) -> dict:
+        """返回当前可接收画像的模型和本机记住的授权状态。"""
         with self.lock:
-            save_json(self.root / "config/local.json", settings.model_dump())
-            if settings.model != self.settings.model:
-                self.model_state = None
+            target = self.profile_target()
+            return dict(target=target, allowed=self.consent == target)
+
+    def authorize(self, target: str, allowed: bool) -> dict:
+        """仅在用户主动勾选或取消时更新本机授权。"""
+        with self.lock:
+            if target != self.profile_target():
+                raise ValueError("画像模型已更改，请刷新后确认")
+            value = target if allowed else ""
+            save_json(self.consent_path, {"target": value})
+            self.consent = value
+            return self.profile_access()
+
+    def profile_models(self, target: str) -> list[ModelConfig]:
+        """在请求开始前复核授权，固定本轮允许接收资料的模型。"""
+        with self.lock:
+            if not self.consent or self.consent != target or target != self.profile_target():
+                raise ValueError("请先勾选画像助手授权，模型变更后需重新确认")
+            return ai.candidates(self.settings.models, "profile")
+
+    def configure(self, settings: Settings, *, persist: bool = True) -> None:
+        """原子写入配置，变更画像接收方时撤销之前的授权。"""
+        with self.lock:
+            new_target = self.profile_target(settings)
+            if self.consent and self.consent != new_target:
+                save_json(self.consent_path, {"target": ""})
+                self.consent = ""
+            if persist:
+                save_json(self.root / "config/local.json", settings.model_dump())
+            if settings.models != self.settings.models:
+                self.probes.clear()
             self.settings = settings
             self.next_run = self.next_slot()
 
-    def probe(self) -> dict:
-        """检查已保存的模型，地址变更时丢弃旧探测结果。"""
-        model = self.settings.model
-        started = time.monotonic()
-        try:
-            ai.probe(model)
-            message = "可用"
-            ok = True
-        except ValueError as exc:
-            message = error_message(exc)
-            ok = False
-        result = dict(
-            ok=ok,
-            message=message,
-            name=model.name,
-            checked=now(),
-            elapsed_ms=round((time.monotonic() - started) * 1000),
-        )
+    def update_models(self, config: ModelList) -> None:
+        """批量更新模型，保留其他设置。"""
         with self.lock:
-            if self.settings.model != model:
-                raise ValueError("模型配置已更改，请重新探测")
-            self.model_state = result
+            self.configure(self.settings.model_copy(update={"models": config.models}))
+
+    def reload_settings(self) -> None:
+        """从本机配置文件读取并校验完整设置，失败时保留当前运行配置。"""
+        with self.lock:
+            path = self.root / "config/local.json"
+            try:
+                settings = Settings.model_validate_json(path.read_bytes())
+            except (OSError, ValueError):
+                raise ValueError("无法加载本地配置，请检查文件内容") from None
+            self.configure(settings, persist=False)
+
+    def probe(self, index: int | None = None) -> dict:
+        """探测指定模型，未指定时按顺序查找首个可用模型。"""
+        models = self.settings.models
+        if index is not None and not 0 <= index < len(models):
+            raise ValueError("模型不存在，请刷新")
+        result = dict(ok=False, message="请先启用模型")
+        for position, model in enumerate(models):
+            if (index is None and not model.enabled) or (index is not None and position != index):
+                continue
+            started = time.monotonic()
+            try:
+                ai.probe(model)
+                message = "可用"
+                ok = True
+            except ValueError as exc:
+                message = error_message(exc)
+                ok = False
+            result = dict(
+                ok=ok,
+                message=message,
+                name=model.name,
+                index=position,
+                checked=now(),
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+            )
+            with self.lock:
+                if self.settings.models != models:
+                    raise ValueError("模型配置已更改，请重新探测")
+                self.probes[position] = result
+            if ok:
+                break
         return result
 
     def progress(self) -> dict:
@@ -110,11 +181,11 @@ class Service:
             profiles=self.store.profiles(),
             tasks=self.recent_tasks(),
             progress=self.progress(),
-            model_state=self.model_state,
+            probes=self.probes.copy(),
+            profile_access=self.profile_access(),
             next_run=datetime.fromtimestamp(self.next_run, UTC).isoformat(),
             channel=self.channel.status(),
             settings=self.settings.model_dump(),
-            remote=self.settings.model.remote,
         )
 
     def submit(
@@ -294,7 +365,7 @@ class Service:
                     snapshots[batch] = self.store.targets(batch)
                 job = json.loads(item["payload"])
                 result = best_match(job, snapshots[batch], self.settings)
-                result["analysis"] = ai.analyze(self.settings.model, job, result)
+                result["analysis"] = ai.analyze(self.settings.models, job, result)
                 self.store.matched(item, result)
             queue(self.store, self.settings)
 

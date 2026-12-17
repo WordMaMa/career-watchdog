@@ -7,8 +7,8 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
-from .ai import ask, redact
-from .settings import ModelConfig, save_json
+from .ai import Models, ask, candidates, redact
+from .settings import save_json
 from .sources import (
     Restricted,
     Rules,
@@ -186,9 +186,9 @@ class Builder:
             ],
         }
 
-    def generate(self, scope: int, focus: str, model: ModelConfig) -> dict:
+    def generate(self, scope: int, focus: str, model: Models) -> dict:
         site = self.store.scope(scope)
-        if not self.store.enabled(site, True) or not model.enabled:
+        if not self.store.enabled(site, True) or not candidates(model, "adapter"):
             raise ValueError("请检查站点状态和模型设置")
         key = site["site_key"]
         with browser_page(site, lambda: self.store.enabled(site, True)) as page:

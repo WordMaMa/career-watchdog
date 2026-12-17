@@ -3,8 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>求职雷达 · Career Watchdog</title>
+    <title>求职雷达</title>
     <link rel="stylesheet" href="/static/style.css" />
+    <script defer src="/static/models.js"></script>
     <script defer src="/static/app.js"></script>
   </head>
   <body>
@@ -21,21 +22,15 @@
           <path d="M20 10a10 10 0 1 0 10 10M20 20 33 7" />
           <circle fill="currentColor" cx="20" cy="20" r="2" />
           <circle cx="11" cy="28" r="2" fill="currentColor" /></svg
-        ><span>求职雷达<small>CAREER WATCHDOG</small></span></a
+        ><span>求职雷达</span></a
       >
       <nav id="nav"></nav>
       <button class="logout plain" data-act="logout">退出登录</button>
-      <div class="sidefoot">
-        <span class="light"></span>本机服务运行中<small
-          >个人工作区　·　v0.2</small
-        >
-      </div>
     </aside>
     <main>
       <header>
         <div>
           <h1 id="title">概览</h1>
-          <p id="subtitle"></p>
         </div>
         <div id="actions" class="row"></div>
       </header>
