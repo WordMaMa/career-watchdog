@@ -29,9 +29,8 @@ const icon = (k) =>
   `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${paths[k]}"/></svg>`;
 const pages = {
   home: ["概览", "掌握招聘动态与匹配进度"],
-  profiles: ["我的画像", "为不同方向保存独立画像，每轮使用一份"],
-  sources: ["招聘来源", "管理关注的公司、招聘范围与适配器版本"],
-  jobs: ["岗位与匹配", "查看岗位原文，按不同画像试算匹配度"],
+  profiles: ["我的画像", "多个方向可同时生效，每个方向独立评分"],
+  sources: ["来源与岗位", "按来源同步和筛选岗位，展开查看各自的匹配结果"],
   settings: ["通知与设置", "配置本地运行、模型与微信通知"],
 };
 const statusNames = {
@@ -42,7 +41,8 @@ const statusNames = {
   unknown: "结果未知",
   accepted: "已受理",
   retry: "等待重试",
-  running: "检查中",
+  running: "同步中",
+  stopping: "正在终止",
   partial: "覆盖不完整",
   complete: "已完成",
   failed: "失败",
@@ -52,7 +52,7 @@ const statusNames = {
   queued: "已排队",
   skipped: "未启用微信推送",
   mixed: "各账号状态不同",
-  cancelled: "已取消",
+  cancelled: "已终止",
   suppressed: "已取消",
   needs_match: "等待匹配",
   ready: "待排版",
@@ -89,11 +89,10 @@ let state,
   page,
   editing,
   rows = [],
-  offset = 0,
   timer,
-  chat = [],
   jobFocus,
-  filters = { search: "", site: "", minimum: 0, blocked: false };
+  filters = { search: "", source: "", minimum: 0, profile: "", blocked: false };
+const expanded = new Set(), offsets = new Map(), shownJobs = new Map();
 function toast(message) {
   const el = $("#toast");
   if ($("#modal").open) $("#modal").append(el);
@@ -112,7 +111,7 @@ function modal(title, body) {
 function closeModal() {
   $("#modal").close();
   $("#form").replaceChildren();
-  chat = [];
+  $("#modal").classList.remove("wide");
   editing = null;
 }
 $("#modal").addEventListener("cancel", (event) => {
@@ -130,6 +129,10 @@ async function api(path, method = "GET", body) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch("/api/" + path, options);
+  if (response.status === 401) {
+    location.reload();
+    throw Error("请重新登录");
+  }
   const data = await response.json().catch(() => ({ detail: "本机服务异常" }));
   if (!response.ok) throw Error(data.detail || "操作失败");
   return data;
@@ -141,12 +144,10 @@ function siteStatus(s) {
   if (s.blocked) return badge("已屏蔽", "bad");
   if (!s.version) return badge("待验证", "warn");
   if (s.paused_reason) return badge("已暂停", "warn");
-  if (!s.enabled) return badge("未启用");
-  if (s.status === "partial") return badge("覆盖不完整", "warn");
-  return badge(
-    s.status === "running" ? "检查中" : s.baseline ? "运行中" : "待清点",
-    "good",
-  );
+  if (state.progress[s.id]) return badge(status(state.progress[s.id].status), "good");
+  if (s.status === "partial") return badge("同步中断", "warn");
+  if (s.status === "cancelled") return badge("已终止");
+  return badge(s.enabled ? "定时开启" : "仅手动", s.enabled ? "good" : "");
 }
 function tasks() {
   return state.tasks
@@ -174,11 +175,11 @@ ${[
   )
   .join("")}</svg>`;
 function home() {
-  const active = state.profiles.find((x) => x.active),
+  const active = state.profiles.filter((x) => x.active),
     on = state.sites.filter((s) => s.enabled && !s.blocked).length;
-  const hero = active
-    ? `<small>生效画像　/　V${active.version}</small><h2>${e(active.body.name)}</h2><p>${e([...active.body.roles, ...active.body.locations].join(" · ") || "新岗位将按当前画像匹配")}</p>${button("go", "查看岗位", "jobs", "", "arrow")}`
-    : `<small>求职工作区</small><h2>从一份求职画像开始</h2><p>导入脱敏简历，或聊聊你想找的工作。雷达会为新岗位打分。</p><div class="row">${button("newProfile", "创建求职画像", "", "", "plus")}${button("aiProfile", "简历 / 对话", "", "secondary", "ai")}</div>`;
+  const hero = active.length
+    ? `<small>生效画像　/　${active.length} 个方向</small><h2>${e(active.map(x => x.body.name).join(" · "))}</h2><p>${e([...new Set(active.flatMap(x => [...x.body.roles, ...x.body.locations]))].join(" · ") || "新岗位将按各画像独立评分")}</p>${button("go", "查看岗位", "sources", "", "arrow")}`
+    : `<small>求职工作区</small><h2>从一份求职画像开始</h2><p>导入脱敏简历，或聊聊你想找的工作。雷达会为新岗位打分。</p><div class="row">${button("newProfile", "创建求职画像", "", "", "plus")}</div>`;
   const cards = [
     ["启用来源", on + " / " + state.sites.length, "sources"],
     ["已收录岗位", state.stats.jobs, "jobs"],
@@ -191,10 +192,10 @@ function home() {
    .slice(0, 5)
    .map(
      (s) =>
-       `<div class="line">${mark(s)}<div class="grow"><h3>${e(s.company)} <span class="muted">· ${e(s.label)}</span></h3><small>${e(s.host)}</small></div>${siteStatus(s)}${button(s.enabled || s.blocked ? "go" : "enable", s.enabled || s.blocked ? "管理" : "启用", s.enabled || s.blocked ? "sources" : s.id, "link")}</div>`,
+       `<div class="line">${mark(s)}<div class="grow"><h3>${e(s.company)} <span class="muted">· ${e(s.label)}</span></h3><small>${e(s.host)}</small></div>${siteStatus(s)}${button("go", "管理", "sources", "link")}</div>`,
    )
    .join("")}</div></section>
- <section class="card"><div class="spread"><h2>最新岗位</h2>${button("go", "查看全部", "jobs", "link")}</div>${rows.length ? jobLines(rows.slice(0, 4)) : empty("还没有收录岗位", "启用招聘来源后，首次检查将静默建立清单。")}</section></div>
+ <section class="card"><div class="spread"><h2>最新岗位</h2>${button("go", "查看全部", "sources", "link")}</div>${rows.length ? jobLines(rows.slice(0, 4)) : empty("还没有收录岗位", "在「来源与岗位」启动同步，首次只建立清单。")}</section></div>
  <div class="stack"><section class="card"><div class="spread"><h2>运行状态</h2>${badge("本机运行", "good")}</div>
  <div class="pad">${[
    ["下次定时检查", dt(state.next_run)],
@@ -219,7 +220,7 @@ function home() {
  <section class="card"><h2>最近任务</h2>${tasks() || empty("暂无任务", "试运行和检查记录会显示在这里。", "sync")}</section></div></div>`;
 }
 function profiles() {
-  return `<div class="stack"><div class="hint good">保存新版本不会自动替换当前画像。切换从下一轮开始生效，历史岗位不会重复通知。</div><div class="cols equal">
+  return `<div class="stack"><div class="hint good">可同时启用多个画像。每轮先合并意向选取岗位，再分别评分，同一岗位按最佳匹配通知一次。启停从下一轮生效。</div><div class="cols equal">
  ${state.profiles
    .map(
      (
@@ -232,29 +233,177 @@ function profiles() {
    .join("")}</div>
  ${state.profiles.length ? "" : `<div class="card">${empty("建立第一份画像", "可以手动填写，也可以用脱敏材料和 AI 对话。", "profiles")}</div>`}</div>`;
 }
-function siteCards(q = "") {
-  return (
-    state.sites
-      .filter((s) =>
-        (s.company + s.host + s.label).toLowerCase().includes(q.toLowerCase()),
-      )
-      .map(
-        (s) => `<section class="card">
- <div class="spread"><div class="row">${mark(s)}<div class="grow"><h2>${e(s.company)} · ${e(s.label)}</h2><small>${e(s.host)}　${s.version ? "v" + s.version : "无可用版本"}</small></div></div>${siteStatus(s)}</div>
- <p class="pad">范围内 ${s.count} 岗　·　进度 ${s.pages || 0} / ${s.total || "—"} 页　·　上次完整检查 ${dt(s.last_full)}</p>
- ${s.error || s.paused_reason ? `<div class="hint warn block">${e(s.paused_reason || s.error)}</div>` : ""}
- <div class="tools">${link(s.url, "官网列表")}
- ${!s.blocked && s.version ? button("enable", s.enabled ? "暂停" : "启用", s.id, s.enabled ? "" : "primary") + button("verify", "试运行", s.id) + (s.enabled ? button("sync", "立即检查", s.id) : "") : ""}
- ${s.blocked ? "" : button("repair", "AI 修复", s.id, "", "ai")}${button("versions", "版本", s.id)}${button("block", s.blocked ? "解除屏蔽" : "屏蔽网站", s.id, "plain danger")}</div></section>`,
-      )
-      .join("") ||
-    empty("没有符合条件的来源", "试试其他公司名称或域名。", "sources")
-  );
+function progressPanel(s) {
+  const t = state.progress[s.id];
+  const busy = t && t.status === "stopping";
+  const text = t
+    ? `${e(t.message)} · ${t.pages} 页 · 已看 ${t.scanned} 条摘要 · 已选 ${t.collected} / ${t.selected || t.limit} 岗`
+    : s.status === "complete"
+      ? `上次同步 ${dt(s.last_full)} · ${s.pages} 页 · 收录 ${s.collected} 岗${s.limited ? "（按上限选取）" : ""}`
+      : e(s.paused_reason || s.error || "尚未同步");
+  return `<div class="spread"><div class="row">${siteStatus(s)}<span class="muted">${text}</span></div>
+    ${t ? `<button class="danger" data-act="stop" data-id="${s.id}" ${busy || t.saved ? "disabled" : ""}>${busy ? "正在终止" : "终止本轮"}</button>`
+       : !s.blocked && s.version && !s.paused_reason ? button("sync", "启动同步", s.id, "primary", "sync") : ""}</div>
+    ${t ? `<progress aria-label="同步进度" ${t.selected ? `value="${t.collected}"` : ""} max="${t.selected || t.limit}"></progress>` : ""}`;
+}
+function siteCards() {
+  return state.sites.map((s) => `<section class="card source-card" id="source-${s.id}">
+    <div class="spread">
+      <div class="row">${mark(s)}<div class="grow"><h2>${e(s.company)} · ${e(s.label)}</h2><small>${e(s.host)}　${s.version ? "v" + s.version : "待验证"}</small></div></div>
+      <div class="row"><label class="limit">每轮最多 <input type="number" id="limit-${s.id}" min="1" max="500" step="1" value="${s.job_limit}"> 岗</label>${button("limit","保存上限",s.id,"link")}</div>
+    </div>
+    <div class="run" id="run-${s.id}">${progressPanel(s)}</div>
+    <div class="tools">${link(s.url, "官网列表")}
+    ${!s.blocked && s.version ? button("enable", s.enabled ? "关闭定时" : "开启定时", s.id) + button("verify", "试运行", s.id) : ""}
+    ${s.blocked ? "" : button("repair", "AI 修复", s.id, "", "ai")}${button("versions", "版本", s.id)}${button("block", s.blocked ? "解除屏蔽" : "屏蔽网站", s.id, "plain danger")}</div>
+    <details class="job-list" data-scope="${s.id}" ${expanded.has(s.id) ? "open" : ""}>
+      <summary><span id="count-${s.id}">岗位 · ${s.count}</span><small>按匹配分从高到低</small></summary>
+      <div id="jobs-${s.id}"></div>
+    </details></section>`).join("");
 }
 function sources() {
-  return `<div class="stack"><div class="hint good">首次启用将静默清点现有岗位。试运行只验证样例，不写入正式岗位库，也不会发送消息。</div>
- <input id="siteQ" placeholder="搜索公司、招聘域名或范围" aria-label="搜索公司"><div class="stack" id="siteList">${siteCards()}</div>
- <section class="card"><h2>最近任务</h2>${tasks() || "<p>暂无任务</p>"}</section></div>`;
+  return `<div class="stack">
+    <section class="card stack">
+      <div class="source-filters">
+        <label>筛选来源<input id="siteQ" value="${e(filters.source)}" placeholder="公司、域名或范围"></label>
+        <label>求职画像<select id="profileFilter"><option value="">全部岗位 · 生效画像最高分</option>
+        ${state.profiles.filter(p => p.state === "confirmed").map(p => {
+          const ref = p.id + ":" + p.version;
+          return `<option value="${e(ref)}" ${filters.profile === ref ? "selected" : ""}>${e(p.body.name)} v${p.version}${p.active ? " · 生效" : ""}</option>`;
+        }).join("")}</select></label>
+        <label>岗位或城市<input id="search" value="${e(filters.search)}" placeholder="输入关键词"></label>
+        <label>最低分<input type="number" id="minimum" min="0" max="100" value="${filters.minimum}"></label>
+        ${button("filter","筛选","","primary")}
+      </div>
+      <div class="spread"><div class="row">${checkbox("includeBlocked", "查看已屏蔽的岗位", filters.blocked)}${button("resetFilters", "重置", "", "link")}</div>
+      <small id="checkSummary"></small></div>
+    </section>
+    <p>全部启动会同步所有可用来源，含仅手动来源。首次同步不推送。按画像筛选时仅显示有匹配且未排除的岗位。</p>
+    <div class="stack" id="siteList">${siteCards()}<div id="noSites" hidden>${empty("没有符合条件的来源","请调整公司名称或域名。","sources")}</div></div>
+    <section class="card"><h2>最近任务</h2><div id="taskList">${tasks() || "<p>暂无任务</p>"}</div></section>
+  </div>`;
+}
+function showSources() {
+  let visible = 0;
+  for (const s of state.sites) {
+    const box = $("#source-" + s.id);
+    box.hidden = !(s.company + s.host + s.label).toLowerCase().includes(filters.source.toLowerCase());
+    if (!box.hidden) visible++;
+    const details = box.querySelector("details");
+    if (!box.hidden && details.open && !$("#jobs-" + s.id).hasChildNodes()) loadJobs(s.id);
+  }
+  $("#noSites").hidden = visible !== 0;
+}
+function checkSummary() {
+  const count = Object.keys(state.progress).length;
+  $("#checkSummary").textContent = `${state.sites.length} 个来源 · ${count} 个同步中 · ${state.profiles.filter(p=>p.active).length} 份生效画像`;
+  $('[data-act="stop"][data-id=""]').disabled = !count;
+}
+async function loadJobs(id) {
+  const area = $("#jobs-" + id);
+  const s = state.sites.find(x => x.id === id);
+  if (s.blocked && !filters.blocked) {
+    area.innerHTML = "<p>如需查看历史岗位，请勾选「查看已屏蔽的岗位」。</p>";
+    return;
+  }
+  const offset = offsets.get(id) || 0;
+  const params = new URLSearchParams({search: filters.search, minimum: filters.minimum, offset, blocked: filters.blocked});
+  if (filters.profile) {
+    const [profile, version] = filters.profile.split(":");
+    params.set("profile", profile);
+    params.set("version", version);
+  }
+  const pending = document.createElement("p");
+  pending.textContent = "正在计算匹配分…";
+  area.replaceChildren(pending);
+  try {
+    const data = await api(`scopes/${id}/jobs?${params}`);
+    if (!pending.isConnected) return;
+    if (offset && offset >= data.total) {
+      offsets.set(id, 0);
+      return loadJobs(id);
+    }
+    $("#count-" + id).textContent = `岗位 · ${data.total} 条`;
+    data.jobs.forEach(j => shownJobs.set(j.id,j));
+    area.innerHTML = data.total
+      ? jobLines(data.jobs) + (data.total > 20 ? `<div class="tools">${offset ? button("prev","上一页",id) : ""}第 ${offset / 20 + 1} / ${Math.ceil(data.total/20)} 页${offset + 20 < data.total ? button("next","下一页",id) : ""}</div>` : "")
+      : empty("暂无符合条件的岗位", "可以调整筛选条件或同步此来源。");
+  } catch (err) {
+    if (pending.isConnected) pending.textContent = err.message;
+  }
+}
+function setupSources() {
+  if (filters.profile && !get("profileFilter")) filters.profile = "";
+  $("#siteQ").oninput = () => {
+    filters.source = get("siteQ");
+    showSources();
+  };
+  for (const el of document.querySelectorAll(".job-list")) {
+    const id = Number(el.dataset.scope);
+    el.ontoggle = () => {
+      if (!el.isConnected) return;
+      if (!el.open) return void expanded.delete(id);
+      expanded.add(id);
+      if (!$("#jobs-" + id).hasChildNodes()) loadJobs(id);
+    };
+  }
+  for (const selector of ["#profileFilter","#includeBlocked"])
+    $(selector).onchange = () => applyFilters();
+  for (const selector of ["#search","#minimum"])
+    $(selector).onkeydown = ev => {
+      if (ev.key === "Enter" && !ev.isComposing) applyFilters();
+    };
+  showSources();
+  checkSummary();
+}
+function applyFilters(reset = false) {
+  if (!reset && !$("#minimum").reportValidity()) return;
+  if (reset) {
+    $("#siteQ").value = $("#search").value = $("#profileFilter").value = "";
+    $("#minimum").value = 0;
+    $("#includeBlocked").checked = false;
+  }
+  filters = { source:get("siteQ"),search:get("search"),profile:get("profileFilter"),
+    minimum:Number(get("minimum") || 0),blocked:checked("includeBlocked") };
+  offsets.clear();
+  shownJobs.clear();
+  for (const s of state.sites) {
+    const box = $("#source-" + s.id);
+    $("#jobs-" + s.id).replaceChildren();
+    $("#count-" + s.id).textContent = "岗位 · " + s.count;
+    if (!box.hidden && (filters.profile || filters.search || filters.minimum)) {
+      box.querySelector("details").open = true;
+      expanded.add(s.id);
+    }
+  }
+  showSources();
+}
+let progressRequest = 0;
+async function refreshProgress() {
+  const list = $("#siteList");
+  const request = ++progressRequest;
+  const update = await api("check/progress");
+  if (!list?.isConnected || request !== progressRequest || page !== "sources") return;
+  const prior = state.progress;
+  const oldSites = state.sites;
+  state.progress = update.progress;
+  state.sites = update.sites;
+  state.tasks = update.tasks;
+  if (state.sites.some(s => !$("#source-" + s.id) || s.paused_reason !== oldSites.find(x=>x.id===s.id)?.paused_reason)) return render();
+  for (const s of state.sites) {
+    const old = oldSites.find(x => x.id === s.id);
+    const current = state.progress[s.id];
+    if (current || prior[s.id] || old.run_id !== s.run_id || old.status !== s.status) {
+      $("#run-" + s.id).innerHTML = progressPanel(s);
+      if (!current) {
+        $("#count-" + s.id).textContent = "岗位 · " + s.count;
+        $("#jobs-" + s.id).replaceChildren();
+        if (expanded.has(s.id)) loadJobs(s.id);
+      }
+    }
+  }
+  $("#taskList").innerHTML = tasks() || "<p>暂无任务</p>";
+  checkSummary();
 }
 function jobLines(list) {
   return list
@@ -262,17 +411,10 @@ function jobLines(list) {
       (
         j,
       ) => `<div class="line"><div class="grow"><h3>${e(j.payload.title)}</h3><p>${e(j.payload.company)} · ${e(j.payload.locations.map((x) => x.raw).join(" / ") || "地点待核实")} · ${dt(j.first_seen)}</p>
- <small>${j.blocked ? "已屏蔽 · " : ""}${j.visible ? "" : "已不可见 · "}${status(j.notification || j.stage)}</small></div>
+ <small>${j.blocked ? "已屏蔽 · " : ""}${j.visible ? "" : "已不可见 · "}${status(j.notification || j.stage)}${j.result?.profile_id ? " · " + e(j.result.profile) : ""}</small></div>
  ${badge(j.result?.score == null ? "未评分" : j.result.score + " 分", j.result?.tier === "solo" ? "good" : "")}${button("detail", "详情", j.id, "link")}</div>`,
     )
     .join("");
-}
-function jobs() {
-  return `<div class="stack"><div class="filters"><input id="search" value="${e(filters.search)}" placeholder="岗位名称或城市" aria-label="岗位名称或城市">
- <select id="site" aria-label="公司"><option value="">全部公司</option>${state.sites.map((s) => `<option value="${e(s.site_key)}" ${filters.site === s.site_key ? "selected" : ""}>${e(s.company)}</option>`).join("")}</select>
- ${fieldInput("minimum", filters.minimum, "最低分", "number")}${button("filter", "筛选", "", "primary")}</div>
- ${checkbox("includeBlocked", "包括已屏蔽网站", filters.blocked)}<div class="card">${rows.length ? jobLines(rows) : empty("没有符合条件的岗位", "请调整筛选条件，或检查已启用的招聘来源。")}</div>
- <div class="row">${offset ? button("prev", "上一页") : ""}第 ${offset / 40 + 1} 页${rows.length === 40 ? button("next", "下一页") : ""}</div></div>`;
 }
 function fieldInput(key, value, label, type) {
   return `<input id="${key}" type="${type}" aria-label="${label}" placeholder="${label}" value="${e(value)}">`;
@@ -290,7 +432,7 @@ function jobDetail(j) {
     `<div class="stack"><h2>${e(p.title)}</h2><p>${e([p.company, p.group, p.department, p.team, p.category, p.locations.map((x) => x.raw).join("/")].filter(Boolean).join(" · "))}</p><div>${link(p.original_url, "岗位原文")}</div>
  <p>编号 ${e(p.external_id)}　·　首次发现 ${dt(j.first_seen)}</p><div class="hint ${p.experience.state === "conflict" ? "warn" : "good"}">经验 ${e(p.experience.raw.join(" / ") || "未披露")} ${p.experience.state === "conflict" ? "（要求冲突，需核实）" : ""}　·　薪资 ${e(p.salary.raw || "未披露")}</div>
  <div id="scorePanel">${scorePanel(j.result)}</div>
- <div class="row"><select id="trialProfile" aria-label="试算画像">${state.profiles.map((x, i) => `<option value="${i}">${e(x.body.name)} v${x.version}</option>`).join("")}</select>${state.profiles.length ? button("trial", "仅试算", "", "primary") : "请先添加画像"}</div>
+ <div class="row"><select id="trialProfile" aria-label="试算画像">${state.profiles.map((x, i) => `<option value="${i}" ${j.result?.profile_id === x.id && j.result?.version === x.version ? "selected" : ""}>${e(x.body.name)} v${x.version}</option>`).join("")}</select>${state.profiles.length ? button("trial", "仅试算", "", "primary") : "请先添加画像"}</div>
  <h3>岗位职责</h3><p class="text">${e(p.responsibilities || "请查看官网详情")}</p><h3>岗位要求</h3><p class="text">${e(p.requirements || "请查看官网详情")}</p></div>`,
   );
 }
@@ -315,11 +457,13 @@ const lists = {
 };
 const weights = [30, 20, 20, 10, 10, 10, 10];
 function editor(p = {}, id = null) {
-  editing = { p, id };
+  editing = { p: {...p}, id, history: [], busy: false };
+  $("#modal").classList.add("wide");
   modal(
     id ? "编辑画像版本" : "新建画像",
-    `<div class="stack">
- <div class="hint good">手动填写后可直接保存。多个条件用逗号分隔，经历与求职偏好分开记录。</div>
+    `<div class="row edit-tabs"><button data-act="tabManual" aria-pressed="true">手动填写</button><button data-act="tabAssistant" aria-pressed="false">${icon("ai")} AI 对话</button></div>
+ <div class="profile-layout"><section class="manual stack">
+ <div><h3>手动填写</h3><p>随时修改 AI 回填的内容。多个条件用逗号分隔。</p></div>
  ${field("name", "画像名称 *", p.name || "", "text", "例：广深后端开发")}
  <div class="fields">${Object.entries(lists)
    .map(([k, v]) => field(k, v, (p[k] || []).join("，")))
@@ -328,7 +472,7 @@ function editor(p = {}, id = null) {
  ${field("min_monthly_cny", "期望税前月薪下限（元）", p.min_monthly_cny, "number")}
  ${field("experience_months", "实际经验（月）", p.experience_months, "number")}</div>
  ${field("education", "教育经历", p.education)}
- ${p.evidence?.length ? `<div class="hint warn">请确认 AI 提取的依据<br>${e(p.evidence.join(" · "))}</div>` : ""}
+ <div id="evidence" class="hint good" ${p.evidence?.length ? "" : "hidden"}>${e(p.evidence?.join(" · "))}</div>
  <details><summary>权重、必选项和未知策略</summary>
  ${Object.entries(dims)
    .map(
@@ -337,11 +481,12 @@ function editor(p = {}, id = null) {
    )
    .join("")}
  <div class="pad">${checkbox("strict", "必选信息未披露时直接排除", p.strict_unknown)}</div>
- <p class="pad">职位别名（JSON）</p><textarea id="aliases">${e(JSON.stringify(p.role_aliases || { 后端开发: ["后台开发"] }))}</textarea></details></div>
+ <p class="pad">职位别名（JSON）</p><textarea id="aliases">${e(JSON.stringify(p.role_aliases || { 后端开发: ["后台开发"] }))}</textarea></details></section>${assistantPanel()}</div>
  <div class="footer">${button("draft", "保存草稿") + button("save", "保存") + button("saveActive", "保存并生效", "", "primary")}</div>`,
   );
+  setupAssistant();
 }
-function readProfile() {
+function readProfile(requireName = true) {
   const p = {
     ...editing.p,
     name: get("name"),
@@ -350,7 +495,8 @@ function readProfile() {
     weights: {},
     strict_unknown: checked("strict"),
   };
-  if (!p.name) throw Error("请填写画像名称");
+  if (!p.name && requireName) throw Error("请填写画像名称");
+  if (!p.name) p.name = "求职意向";
   for (const key of Object.keys(lists))
     p[key] = get(key)
       .split(/[，,、\n]/)
@@ -373,52 +519,135 @@ function readProfile() {
   }
   return p;
 }
-function intake() {
+function assistantPanel() {
   const m = state.settings.model;
-  chat = [];
-  modal(
-    "从简历或对话建立画像",
-    `<div class="stack">
- <div class="hint warn"><h3>请先脱敏，保护个人信息</h3>请移除姓名、手机号、邮箱、证件号、住址、照片、二维码、个人链接及客户或公司的保密信息。自动遮盖可能遗漏，请逐项复核。也可以直接描述求职意向。</div>
- ${checkbox("consent", "我已检查材料，同意在本机解析")}
- <fieldset id="inputArea" class="stack" disabled style="border:0;padding:0;margin:0">
- <label>上传文件 · PDF、Word、图片或 TXT（最多 10 MB）<input type="file" id="file" accept=".txt,.pdf,.docx,.doc,.png,.jpg,.jpeg,.webp"></label>
- <label>脱敏预览或对话内容<textarea id="text" rows="7" placeholder="例如，我有三年后端经验，想在深圳从事 Python 开发…"></textarea></label>
- <div id="question"></div>
- <p>发送至${state.remote ? "远程" : "本机"}模型 · ${e(m.base_url)} · ${e(m.name || "未配置")}</p>
- ${checkbox("reviewed", "我已复核以上实际待发送的文本")}
- ${state.remote ? checkbox("remoteOK", "我同意本次向上述远程服务发送脱敏文字") : ""}</fieldset>
- <div class="footer">${button("newProfile", "改用手填") + button("ask", "生成画像草稿", "", "primary", "ai")}</div></div>`,
-  );
-  $("#consent").onchange = () => {
-    $("#inputArea").disabled = !checked("consent");
-  };
-  const reset = () => {
-    $("#reviewed").checked = false;
-    if ($("#remoteOK")) $("#remoteOK").checked = false;
-  };
-  $("#text").oninput = reset;
-  $("#file").onchange = async () => {
-    const file = $("#file").files[0];
-    if (!file || !checked("consent")) return;
-    reset();
-    $("#question").textContent = "正在本机解析…";
-    const area = $("#text");
-    try {
-      const res = await post(
-        "materials/preview?consent=true&ext=" +
-          encodeURIComponent(file.name.split(".").pop()),
-        file,
-      );
-      if (area.isConnected) {
-        area.value = res.text;
-        reset();
-        $("#question").textContent = "已完成本机解析，请删改敏感内容。";
-      }
-    } catch (err) {
-      if (area.isConnected) $("#question").textContent = err.message;
+  const enabled = m.enabled && (!state.remote || m.remote_purposes.includes("profile"));
+  return `<section class="chat-panel">
+    <div class="spread"><h3>${icon("ai")} AI 对话</h3>${badge(m.enabled ? m.name : "未启用", enabled ? "good" : "")}</div>
+    <div class="hint warn"><b>请务必先脱敏</b><br>移除姓名、电话、邮箱、证件、住址、照片、二维码、链接和保密内容。文件在本机解析，请复核预览后发送。</div>
+    <div class="messages" id="chatLog" role="log" aria-live="polite"><div class="bubble"><small>AI 助手</small>可以上传脱敏简历，或直接聊聊你想做的工作。每次回复都会同步更新表单。</div></div>
+    ${enabled ? "" : `<p class="danger">请在「通知与设置」中${!m.enabled ? "启用并保存模型" : "授权远程模型用于画像助手"}。</p>`}
+    <div class="compose">
+      <div class="spread"><label class="fileLabel" for="file">${icon("plus")} 上传脱敏简历<input type="file" id="file" accept=".txt,.pdf,.docx,.doc,.png,.jpg,.jpeg,.webp"></label>
+      <small>PDF、Word、图片、TXT · 10 MB</small></div>
+      <textarea id="text" rows="4" maxlength="45000" placeholder="例如，想在深圳做后端开发…" aria-label="对话或脱敏简历预览"></textarea>
+      <small id="chatStatus" role="status"></small>
+      <small id="consentNote">发送即同意本次对话将脱敏文字、表单内容和近期对话发送至${state.remote ? "远程" : "本机"}模型 ${e(m.base_url)} · ${e(m.name || "未配置")}。关闭编辑器后结束授权。</small>
+      <div class="spread"><small>Enter 发送 · Shift + Enter 换行</small><button data-act="ask" class="primary" ${enabled ? "" : "disabled"}>${state.remote ? "同意并发送" : "发送"}</button></div>
+    </div></section>`;
+}
+function setEditorTab(assistant) {
+  $(".profile-layout").classList.toggle("chat-tab", assistant);
+  $('[data-act="tabManual"]').setAttribute("aria-pressed", String(!assistant));
+  $('[data-act="tabAssistant"]').setAttribute("aria-pressed", String(assistant));
+  $("#modal").scrollTop = 0;
+}
+function setupAssistant() {
+  const area = $("#text"), file = $("#file"), send = $('[data-act="ask"]'), notice = $("#chatStatus");
+  area.onkeydown = event => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      if (!editing.busy) send.click();
     }
   };
+  file.onchange = async () => {
+    const selected = file.files[0];
+    if (!selected || editing.busy) return;
+    file.value = "";
+    if (selected.size > 10*1024*1024) return toast("请选择 10 MB 以内的文件");
+    if (!confirm("请先移除简历中的姓名、联系方式、照片、证件号和保密信息。已脱敏并同意在本机解析这份文件？")) return;
+    const session = editing;
+    session.busy = true;
+    const disabled = send.disabled;
+    area.disabled = file.disabled = send.disabled = true;
+    notice.textContent = "正在本机解析…";
+    try {
+      const res = await post("materials/preview?consent=true&ext=" + encodeURIComponent(selected.name.split(".").pop()), selected);
+      if (editing !== session) return;
+      area.value = [area.value, res.text].filter(Boolean).join("\n");
+      area.classList.add("preview");
+      notice.textContent = "请复核预览并删改敏感内容，点击发送后才会交给模型。";
+    } catch (err) {
+      notice.textContent = err.message;
+    } finally {
+      session.busy = false;
+      area.disabled = file.disabled = false;
+      send.disabled = disabled;
+    }
+  };
+}
+function bubble(role, text) {
+  const log = $("#chatLog");
+  const element = document.createElement("div");
+  element.className = "bubble " + role;
+  element.innerHTML = `<small>${role === "user" ? "我" : "AI 助手"}</small>${e(text)}`;
+  log.append(element);
+  log.scrollTop = log.scrollHeight;
+  return element;
+}
+function fillProfile(changes, before) {
+  const labels = {...lists, name:"画像名称",education:"教育经历",experience_months:"实际经验",
+    max_required_months:"经验门槛",min_monthly_cny:"期望薪资"};
+  const changed = [];
+  for (const [key,value] of Object.entries(changes)) {
+    if (key === "evidence") {
+      editing.p.evidence = value;
+      $("#evidence").textContent = value.join(" · ");
+      $("#evidence").hidden = !value.length;
+    } else if (Object.hasOwn(labels,key)) {
+      const input = $("#" + key);
+      if (input.value !== before[key]) continue;
+      const next = Array.isArray(value) ? value.join("，") : String(value);
+      if (next !== input.value) {
+        input.value = next;
+        changed.push(labels[key]);
+        input.classList.add("filled");
+        setTimeout(() => input.classList.remove("filled"), 2200);
+      }
+    }
+  }
+  return changed;
+}
+async function askAssistant() {
+  const session = editing, area = $("#text"), notice = $("#chatStatus"), m = state.settings.model;
+  if (session.busy) return;
+  const text = get("text");
+  if (!text || text.length > 45000) throw Error("请提供 1 到 45000 字的脱敏内容");
+  const current = readProfile(false);
+  const before = Object.fromEntries([...document.querySelectorAll(".manual input")].map(el => [el.id,el.value]));
+  session.busy = true;
+  area.value = "";
+  area.classList.remove("preview");
+  $("#file").disabled = true;
+  const mine = bubble("user", text);
+  notice.textContent = "正在整理画像…";
+  try {
+    const result = await post("profiles/draft", {
+      text, current, history: session.history.slice(-12),
+      reviewed:true,remote_confirmed:state.remote,
+      target:m.base_url + " · " + m.name
+    });
+    if (editing !== session) return;
+    const changed = fillProfile(result.profile,before);
+    const reply = result.question || "已整理好，可以继续补充或保存。";
+    session.history.push({role:"user",content:text.slice(0,2000)},{role:"assistant",content:reply});
+    bubble("assistant",reply);
+    notice.textContent = changed.length ? "已回填 · " + changed.join("、") : "已保留当前表单";
+    $('[data-act="ask"]').textContent = "发送";
+    if (state.remote) $("#consentNote").textContent = "本次对话已授权 · " + m.base_url + " · " + m.name;
+  } catch (err) {
+    if (editing !== session) return;
+    mine.remove();
+    area.value = [text,area.value].filter(Boolean).join("\n");
+    notice.textContent = err.message;
+  } finally {
+    session.busy = false;
+    if (editing === session) $("#file").disabled = false;
+  }
+}
+function modelStatus(result) {
+  if (!result) return `<p>${state.settings.model.enabled ? "尚未探测已保存的模型" : "模型未启用"}</p>`;
+  return `<div class="hint ${result.ok ? "good" : "bad"}">${e(result.name)} · ${e(result.message)}<small>${dt(result.checked)} · ${result.elapsed_ms} ms</small></div>`;
 }
 function settings() {
   const s = state.settings,
@@ -442,7 +671,7 @@ function settings() {
  ]
    .map(([k, v]) => checkbox("allow" + k, v, m.remote_purposes.includes(k)))
    .join("")}</div>
- <div class="row">${button("config", "保存设置", "", "primary") + button("testAI", "测试已保存的模型")}</div></section>
+ <div class="row">${button("config", "保存设置", "", "primary") + button("testAI", "探测已保存的模型")}</div><div id="modelState">${modelStatus(state.model_state)}</div></section>
  <section class="card stack"><h2>检查与推送策略</h2><div class="fields">${Object.entries(
    opts,
  )
@@ -553,16 +782,20 @@ function report(r) {
  ${(r.samples || []).map((x) => `<div class="line"><div class="grow"><b>${e(x.title)}</b><small>${e(x.location)} · ${e(x.id)}</small></div>${link(x.url, "原文")}</div>`).join("")}
  ${r.diff ? `<details><summary>规则变更</summary><pre>${e(r.diff)}</pre></details>` : ""}`;
 }
+let renderId = 0;
 async function render() {
+  if (location.hash === "#jobs") history.replaceState(null, "", "#sources");
   const current = (page = Object.hasOwn(pages, location.hash.slice(1))
     ? location.hash.slice(1)
     : "home");
-  state = await api("status");
-  if (current === "home") rows = await api("jobs");
-  if (current === "jobs")
-    rows = await api("jobs?" + new URLSearchParams({ ...filters, offset }));
-  if (current === "settings") rows = await api("messages");
-  if (current !== page) return;
+  const seq = ++renderId;
+  const updated = await api("status");
+  const data = current === "home" ? await api("jobs?recent=true") :
+    current === "settings" ? await api("messages") : [];
+  if (seq !== renderId || current !== page) return;
+  state = updated;
+  rows = data;
+  shownJobs.clear();
   $("#nav").innerHTML = Object.entries(pages)
     .map(
       ([key, [name]]) =>
@@ -572,18 +805,13 @@ async function render() {
   $("#title").textContent = pages[page][0];
   $("#subtitle").textContent = pages[page][1];
   $("#actions").innerHTML = {
-    home: button("sync", "立即检查", "", "primary", "sync"),
-    profiles:
-      button("aiProfile", "简历 / 对话", "", "", "ai") +
-      button("newProfile", "手动新建", "", "primary", "plus"),
-    sources: button("add", "添加网站", "", "primary", "plus"),
-    jobs: button("refresh", "刷新", "", "", "sync"),
-    settings: badge("仅本机访问", "good"),
+    home: "",
+    profiles: button("newProfile", "新建画像", "", "primary", "plus"),
+    sources: button("add", "添加网站", "", "", "plus") + button("stop", "全部终止", "", "danger") + button("sync", "全部启动", "", "primary", "sync"),
+    settings: badge("已登录", "good"),
   }[page];
-  $("#content").innerHTML = { home, profiles, sources, jobs, settings }[page]();
-  if ($("#siteQ"))
-    $("#siteQ").oninput = () =>
-      ($("#siteList").innerHTML = siteCards(get("siteQ")));
+  $("#content").innerHTML = { home, profiles, sources, settings }[page]();
+  if (page === "sources") setupSources();
 }
 async function act(a, id) {
   const s = state.sites.find((x) => x.id === Number(id)),
@@ -599,42 +827,19 @@ async function act(a, id) {
       return render();
     case "newProfile":
       return editor();
-    case "aiProfile":
-      return intake();
+    case "tabManual":
+    case "tabAssistant":
+      return setEditorTab(a === "tabAssistant");
     case "edit":
       return editor(p.body, p.id);
     case "clone":
       return editor({ ...p.body, name: p.body.name + " · 副本" });
-    case "ask": {
-      if (
-        !checked("consent") ||
-        !checked("reviewed") ||
-        !get("text") ||
-        (state.remote && !checked("remoteOK"))
-      )
-        throw Error("请先完成脱敏复核和授权");
-      const m = state.settings.model,
-        area = $("#text");
-      const result = await post("profiles/draft", {
-        text: get("text"),
-        reviewed: true,
-        remote_confirmed: state.remote && checked("remoteOK"),
-        target: m.base_url + " · " + m.name,
-      });
-      if (!area.isConnected) return;
-      chat = [result.profile];
-      $("#question").innerHTML =
-        `<div class="hint good">${e(result.question || "已生成草稿，可以继续补充或核对画像。")}</div>${button("useDraft", "核对草稿", "", "link")}`;
-      $("#reviewed").checked = false;
-      if ($("#remoteOK")) $("#remoteOK").checked = false;
-      if (result.question) area.value += "\n" + result.question + "\n";
-      return;
-    }
-    case "useDraft":
-      return editor(chat[0]);
+    case "ask":
+      return askAssistant();
     case "draft":
     case "save":
     case "saveActive": {
+      if (editing.busy) throw Error("请等待本轮处理完成再保存");
       const latest = Math.max(
         ...state.profiles
           .filter((x) => x.id === editing.id)
@@ -656,7 +861,7 @@ async function act(a, id) {
     case "disableProfile":
       await post(
         "profiles/activate",
-        a === "activate" ? { id: p.id, version: p.version } : {},
+        { id: p.id, version: p.version, active: a === "activate" },
       );
       msg = "已更新，下轮生效";
       break;
@@ -665,10 +870,23 @@ async function act(a, id) {
         return;
       await api("profiles/" + p.id, "DELETE");
       break;
+    case "logout":
+      await post("auth/logout");
+      location.replace("/");
+      return;
     case "sync":
-      await post("check" + (id ? "?scope=" + id : ""));
-      msg = "检查已启动";
-      break;
+    case "stop": {
+      const result = await post((a==="sync" ? "check" : "check/stop") + (id ? "?scope=" + id : ""));
+      toast(a==="sync" ? `已启动 ${result.tasks.length} 个来源` : `已请求终止 ${result.stopped} 个来源`);
+      return refreshProgress();
+    }
+    case "limit": {
+      const input = $("#limit-" + id);
+      if (!input.reportValidity() || !input.value) throw Error("每轮上限为 1 到 500 个岗位");
+      await api("scopes/" + id, "PATCH", {job_limit:Number(input.value)});
+      toast("上限已保存，下轮生效");
+      return;
+    }
     case "enable":
     case "block": {
       if (
@@ -687,7 +905,7 @@ async function act(a, id) {
       );
       msg =
         a === "enable" && !s.enabled
-          ? "已启用，将按计划检查。也可点击立即检查。"
+          ? "已开启定时同步。"
           : "来源状态已更新";
       break;
     }
@@ -735,7 +953,7 @@ async function act(a, id) {
       break;
     }
     case "detail":
-      return jobDetail(await api("jobs/" + id));
+      return jobDetail(shownJobs.get(Number(id)) || rows.find(x => page === "home" && x.id === Number(id)) || await api("jobs/" + id));
     case "trial": {
       const selected = state.profiles[get("trialProfile")];
       $("#scorePanel").innerHTML = scorePanel(
@@ -747,20 +965,14 @@ async function act(a, id) {
       return;
     }
     case "filter":
-      filters = {
-        search: get("search"),
-        site: get("site"),
-        minimum: Number(get("minimum") || 0),
-        blocked: checked("includeBlocked"),
-      };
-      offset = 0;
-      return render();
+    case "resetFilters":
+      return applyFilters(a === "resetFilters");
     case "prev":
-      offset -= 40;
-      return render();
-    case "next":
-      offset += 40;
-      return render();
+    case "next": {
+      const scope = Number(id);
+      offsets.set(scope, Math.max(0, (offsets.get(scope)||0)+(a==="next"?20:-20)));
+      return loadJobs(scope);
+    }
     case "config": {
       const newSettings = { ...state.settings };
       for (const k in newSettings)
@@ -785,10 +997,23 @@ async function act(a, id) {
         $("#allow" + k).checked = false;
       toast("已填入 DeepSeek 配置，请选择用途后保存");
       return;
-    case "testAI":
-      await post("model/test");
-      toast("模型连接正常");
+    case "testAI": {
+      const panel = $("#modelState");
+      const saved = state.settings.model;
+      if (get("base") !== saved.base_url || get("modelName") !== saved.name ||
+          checked("modelOn") !== saved.enabled || Number(get("timeout")) !== saved.timeout_seconds) {
+        panel.textContent = "配置已改动，请先保存设置再探测。";
+        return;
+      }
+      panel.textContent = "正在探测 " + (state.settings.model.name || "已保存的模型") + "…";
+      try {
+        const result = await post("model/test");
+        if (panel.isConnected) panel.innerHTML = modelStatus(result);
+      } catch (err) {
+        panel.textContent = err.message;
+      }
       return;
+    }
     case "addWechat":
       return editWechat();
     case "renameWechat":
@@ -880,7 +1105,8 @@ document.addEventListener("click", async (ev) => {
   } catch (err) {
     toast(err.message);
   } finally {
-    b.disabled = false;
+    if (b.isConnected && b.dataset.act === "stop" && !b.dataset.id) checkSummary();
+    else b.disabled = false;
   }
 });
 window.addEventListener("hashchange", () => {
@@ -894,14 +1120,12 @@ setInterval(async () => {
   try {
     if (page === "settings") {
       await refreshChannel();
-    } else if ((page === "home" || page === "sources") && !getSearch())
-      await render();
+    } else if (page === "home") await render();
   } catch {
     toast("本机服务连接中断");
   }
 }, 5000);
-function getSearch() {
-  return (
-    $("#siteQ") && (document.activeElement === $("#siteQ") || get("siteQ"))
-  );
-}
+setInterval(() => {
+  if (page === "sources" && $("#siteList") && !document.hidden && !$("#modal").open)
+    refreshProgress().catch(() => toast("进度更新失败，正在重试"));
+}, 1800);

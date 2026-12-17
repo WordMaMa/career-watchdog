@@ -85,27 +85,52 @@ def _complete(config: ModelConfig, instruction: str, payload: dict) -> dict:
     raise ValueError("模型连接失败或返回格式无效，请检查地址、模型和授权")
 
 
-def draft(config: ModelConfig, text: str, confirmed: bool) -> dict:
-    if not text.strip() or redact(text) != text:
-        raise ValueError("请先复核并移除仍可识别的个人信息")
+def draft(
+    config: ModelConfig,
+    text: str,
+    confirmed: bool,
+    current: Profile | None = None,
+    history: list[dict] | None = None,
+) -> dict:
+    """在本轮回答和近期上下文中提取增量，保留手动配置的评分策略。"""
     fields = Profile.model_json_schema()["properties"]
+    allowed = set(fields) - {"weights", "required_dimensions", "strict_unknown", "role_aliases"}
+    existing = current.model_dump(include=allowed, exclude_none=True) if current else {}
+    if existing.get("name") == "求职意向":
+        existing.pop("name")
+    payload = {"current": existing, "history": history or [], "text": text}
+    for value in (
+        text,
+        json.dumps(existing, ensure_ascii=False),
+        json.dumps(history, ensure_ascii=False),
+    ):
+        if not text.strip() or redact(value) != value:
+            raise ValueError("请先复核并移除对话或画像中仍可识别的个人信息")
     answer = ask(
         config,
         "profile",
-        "整理成求职画像。仅返回 {profile:画像,question:一个必要的追问}，画像允许的字段为"
-        + json.dumps(fields, ensure_ascii=False)
-        + "。name 是意向概括而非姓名，经历和意向分开，locations 只放目标城市，experience_months 为实际经验月数，max_required_months 必须有明确意向。evidence 写简短依据及位置。不要生成权重或必选条件。",
-        {"text": text},
+        "你是中文求职画像助手。current 是当前表单，history 是近期对话，text 是本轮用户回答。"
+        "仅返回 JSON 对象，profile 仅含本轮明确补充或修改的字段，question 是一句必要的追问。"
+        "不要重复询问已有信息，信息充分时 question 留空。不要把助手的提问当成用户事实。"
+        "列表字段需合并保留既有意向，只有用户明确纠正时才替换。无名称时用意向概括生成 name，禁止使用姓名。"
+        "已有技能和目标技能、实际经历和求职意向分开。locations 只放目标城市，经验按月，薪资按元。"
+        "max_required_months 必须有明确意向。evidence 写简短依据。允许的字段为"
+        + json.dumps({key: v for key, v in fields.items() if key in allowed}, ensure_ascii=False),
+        payload,
         confirmed,
     )
     data = answer.get("profile")
     if not isinstance(data, dict):
         raise ValueError("画像格式无效")
-    allowed = set(fields) - {"weights", "required_dimensions", "strict_unknown", "role_aliases"}
-    profile = Profile.model_validate(
-        {k: v for k, v in data.items() if k in allowed and v is not None}
-    )
-    return {"profile": profile.model_dump(), "question": str(answer.get("question", ""))[:160]}
+    changes = {
+        k: v for k, v in data.items() if k in allowed and v is not None and v != "" and v != []
+    }
+    merged = {"name": "求职意向", **existing, **changes}
+    profile = Profile.model_validate(merged)
+    question = redact(str(answer.get("question") or ""))[:160]
+    if not existing.get("name"):
+        changes["name"] = profile.name
+    return {"profile": profile.model_dump(include=set(changes)), "question": question}
 
 
 def analyze(config: ModelConfig, job: dict, result: dict) -> str:

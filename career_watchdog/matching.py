@@ -150,3 +150,68 @@ def evaluate(job: dict, profile: Profile | None, settings: Settings) -> dict:
         profile=p.name,
         rule_version=1,
     )
+
+
+def best_match(job: dict, targets: list[tuple[str, int, Profile]], settings: Settings) -> dict:
+    """分别评分，优先选取未排除的最高分，岗位仅通知一次。"""
+    if not targets:
+        return evaluate(job, None, settings)
+    choices = []
+    for pid, version, profile in targets:
+        result = evaluate(job, profile, settings)
+        choices.append(dict(result, profile_id=pid, version=version))
+    return max(
+        choices,
+        key=lambda r: (
+            r["tier"] != "excluded",
+            r["score"] if r["score"] is not None else -1,
+            r["tier"] == "solo",
+        ),
+    )
+
+
+def display_match(row: dict, targets: list[tuple[str, int, Profile]], settings: Settings) -> dict:
+    """按当前筛选重新计分，仅在岗位和画像版本相同时复用原有分析。"""
+    result = best_match(row["payload"], targets, settings)
+    prior = row.get("result") or {}
+    if (
+        prior.get("analysis")
+        and row.get("matched_revision") == row["revision"]
+        and all(result.get(k) == prior.get(k) for k in ("profile_id", "version"))
+    ):
+        result["analysis"] = prior["analysis"]
+    return result
+
+
+def union_profile(profiles: list[Profile]) -> Profile | None:
+    """合并正向意向和较宽的数值范围，排除词及必选项留给独立评分。"""
+    if not profiles:
+        return None
+
+    def terms(field: str) -> list[str]:
+        return list(dict.fromkeys(t for p in profiles for t in getattr(p, field) if t))
+
+    roles = list(
+        dict.fromkeys(
+            alias
+            for p in profiles
+            for role in p.roles
+            for alias in [role, *p.role_aliases.get(role, [])]
+        )
+    )
+    return Profile(
+        name="本轮意向",
+        roles=roles,
+        role_aliases={},
+        locations=terms("locations"),
+        organizations=terms("organizations"),
+        industries=terms("industries"),
+        skill_targets=list(dict.fromkeys(terms("skill_targets") + terms("skills"))),
+        max_required_months=max(
+            (p.max_required_months for p in profiles if p.max_required_months is not None),
+            default=None,
+        ),
+        min_monthly_cny=min(
+            (p.min_monthly_cny for p in profiles if p.min_monthly_cny is not None), default=None
+        ),
+    )

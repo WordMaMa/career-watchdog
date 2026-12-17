@@ -72,6 +72,8 @@ def test_profile_snapshot_and_erasure(service):
     service.process()
     assert st.jobs()[0]["result"]["score"] == 100
     assert st.jobs()[0]["result"]["profile"] == "广州"
+    assert len(st.targets()) == 2
+    st.activate(a["id"], a["version"], False)
     insert(st, 1, [3])
     service.process()
     assert st.jobs()[0]["result"]["score"] == 0
@@ -152,3 +154,21 @@ def test_disappearance_requires_two_complete_cycles(service):
         ]
         == 1
     )
+
+
+def test_independent_scores_rank_before_paging(service):
+    st = service.store
+    a = st.save_profile(Profile(name="开发", roles=["开发"]), None, None, True)
+    b = st.save_profile(Profile(name="设计", roles=["设计"]), None, None, True)
+    insert(st, 1, [1], title="软件开发")
+    insert(st, 1, list(range(2, 26)), title="平面设计")
+    service.process()
+    assert len(st.targets()) == 2
+    assert st.jobs()[0]["result"]["profile"] == "设计"
+    selected = st.ranked(1, service.settings, "", 0, a["id"], 1, 0, False)
+    assert selected["total"] == 1 and selected["jobs"][0]["external_id"] == "1"
+    assert selected["jobs"][0]["result"]["score"] == 100
+    assert st.ranked(1, service.settings, "", 0, b["id"], 1, 20, False)["total"] == 24
+    assert st.ranked(2, service.settings, "", 0, None, None, 0, False)["total"] == 0
+    st.save_profile(Profile(name="测试"), a["id"], 1, True)
+    assert sorted((pid, v) for pid, v, _ in st.targets()) == sorted([(a["id"], 2), (b["id"], 1)])

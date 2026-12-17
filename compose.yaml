@@ -9,6 +9,7 @@ services:
       - "127.0.0.1:${CAREER_WATCHDOG_PORT:-8765}:8765"
     environment:
       HOME: /tmp
+      CAREER_WATCHDOG_PUBLIC_HOST: "${CAREER_WATCHDOG_PUBLIC_HOST:-}"
       CAREER_WATCHDOG_API_KEY: "${CAREER_WATCHDOG_API_KEY:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"

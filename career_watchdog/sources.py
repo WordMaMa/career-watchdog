@@ -8,6 +8,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
@@ -29,6 +30,7 @@ class Rules(Input):
     experience: str = ""
     salary: str = ""
     display_id: str = ""
+    updated_at: str = ""
     next_page: str = ""
     id_query: str = ""
     path_index: int = Field(default=-1, ge=-10, le=10)
@@ -273,7 +275,8 @@ def advance(page: Page, rules: Rules, signature: str) -> None:
     page.wait_for_timeout(450)
 
 
-def records(page: Page, site: dict, rules: Rules, limit: int = 0) -> Iterator[Listing]:
+def summaries(page: Page, rules: Rules) -> list[dict]:
+    """先读取列表可见字段，不打开详情或弹窗。"""
     fields = {
         k: getattr(rules, k)
         for k in (
@@ -284,6 +287,7 @@ def records(page: Page, site: dict, rules: Rules, limit: int = 0) -> Iterator[Li
             "experience",
             "salary",
             "display_id",
+            "updated_at",
         )
     }
     cards = page.locator(rules.cards)
@@ -293,35 +297,64 @@ def records(page: Page, site: dict, rules: Rules, limit: int = 0) -> Iterator[Li
         for(const [key,sel] of Object.entries(fields)){
           if(sel) obj[key]=(sel===':scope'?card:card.querySelector(sel))?.innerText?.trim() || '';
         }
+        obj.updated_at ||= card.innerText.match(/20\\d{2}[-./年]\\d{1,2}[-./月]\\d{1,2}/)?.[0] || '';
         obj.url=(link?card.querySelector(link):card)?.getAttribute('href')||'';
         return obj
     })""",
         {"fields": fields, "link": rules.link},
     )
-    for i, row in enumerate(raw[: limit or None]):
-        if row["url"] and not row["url"].startswith(("javascript:", "#")):
-            url = urljoin(page.url, row["url"])
-        elif site["site_key"] in {"tencent", "alibaba"}:
-            with page.expect_popup(timeout=9000) as info:
-                cards.nth(i).locator(rules.title).first.click()
-            detail = info.value
+    for row in raw:
+        date = re.search(
+            r"(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?",
+            row.get("updated_at") or "",
+        )
+        row["updated_at"] = None
+        if date:
             try:
-                detail.wait_for_url(
-                    lambda target: (
-                        rules.id_query in parse_qs(urlsplit(target).query)
-                        or "positionDetailUrl" in parse_qs(urlsplit(target).query)
-                    ),
-                    wait_until="commit",
-                )
-                url = detail_url(detail.url, site["host"])
-            finally:
-                detail.close()
-        else:
-            raise ValueError("岗位缺少公开详情链接")
-        public_url(url, site["host"])
-        row["url"] = url
-        row["display_id"] = re.sub(r"^职位\s*ID[：:]\s*", "", row.get("display_id", ""))
-        yield Listing(**row)
+                row["updated_at"] = datetime(*(int(v or 0) for v in date.groups())).isoformat()
+            except ValueError:
+                pass
+    return raw
+
+
+def linked(row: dict) -> bool:
+    """判断当前摘要是否可以直接解析详情链接。"""
+    return bool(row["url"] and not row["url"].startswith(("javascript:", "#")))
+
+
+def listing(page: Page, site: dict, rules: Rules, i: int, row: dict) -> Listing:
+    """仅为入选的条目解析同站链接，弹窗型网站需回到原页。"""
+    row = row.copy()
+    if linked(row):
+        url = urljoin(page.url, row["url"])
+    elif site["site_key"] in {"tencent", "alibaba"}:
+        cards = page.locator(rules.cards)
+        with page.expect_popup(timeout=9000) as info:
+            cards.nth(i).locator(rules.title).first.click()
+        detail = info.value
+        try:
+            detail.wait_for_url(
+                lambda target: (
+                    rules.id_query in parse_qs(urlsplit(target).query)
+                    or "positionDetailUrl" in parse_qs(urlsplit(target).query)
+                ),
+                wait_until="commit",
+            )
+            url = detail_url(detail.url, site["host"])
+        finally:
+            detail.close()
+    else:
+        raise ValueError("岗位缺少公开详情链接")
+    public_url(url, site["host"])
+    row["url"] = url
+    row["display_id"] = re.sub(r"^职位\s*ID[：:]\s*", "", row.get("display_id", ""))
+    return Listing(**row)
+
+
+def records(page: Page, site: dict, rules: Rules, limit: int = 0) -> Iterator[Listing]:
+    """按页面顺序提供验证样本。"""
+    for i, row in enumerate(summaries(page, rules)[: limit or None]):
+        yield listing(page, site, rules, i, row)
 
 
 def detail_record(page: Page, site: dict, rules: Rules, item: Listing) -> Listing:

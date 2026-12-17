@@ -9,7 +9,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .matching import Profile
+from .matching import Profile, display_match
+from .settings import Settings
 
 SCHEMA = Path(__file__).with_name("schema.sql")
 
@@ -49,9 +50,9 @@ class Store:
 
     @staticmethod
     def _initialize(db: sqlite3.Connection) -> None:
-        """在同一事务中迁移原通知，旧记录只归属于原微信。"""
+        """一次性更新原有通知、来源上限和批次画像关联。"""
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 2:
+        if version > 3:
             raise ValueError("数据库版本较新，请升级应用")
         schema = SCHEMA.read_text(encoding="utf8")
         before = after = ""
@@ -63,6 +64,14 @@ class Store:
             after = """INSERT INTO message_items(job_id,message_id,part,account_id)
                 SELECT job_id,message_id,part,'legacy' FROM original_items;
                 DROP TABLE original_items;"""
+        if version in (1, 2):
+            before += """DROP INDEX IF EXISTS active_profile;
+                ALTER TABLE scopes ADD COLUMN job_limit INTEGER NOT NULL DEFAULT 50 CHECK(job_limit BETWEEN 1 AND 500);
+                ALTER TABLE runs ADD COLUMN collected INTEGER DEFAULT 0;
+                ALTER TABLE runs ADD COLUMN limited INTEGER DEFAULT 0;
+                ALTER TABLE runs ADD COLUMN manual INTEGER DEFAULT 0;"""
+            after += """INSERT INTO batch_profiles SELECT id, profile_id, profile_version
+                FROM batches WHERE profile_id IS NOT NULL;"""
         db.executescript("BEGIN IMMEDIATE;\n" + before + schema + after + "COMMIT;")
 
     @contextmanager
@@ -117,7 +126,7 @@ class Store:
 
     def sites(self) -> list[dict]:
         rows = self.read("""SELECT s.*,c.*,v.version,v.rules,v.digest,r.pages,r.total,r.status,r.error,
-            r.started,r.added,(SELECT count(*) FROM sightings WHERE scope=c.id AND missed<2) AS count
+            r.started,r.added,r.collected,r.limited,r.id AS run_id,(SELECT count(*) FROM sightings WHERE scope=c.id AND missed<2) AS count
             FROM sites s JOIN scopes c USING(site_key)
             LEFT JOIN adapter_versions v ON v.site_key=s.site_key AND v.active
             LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE scope=c.id) ORDER BY c.id""")
@@ -131,19 +140,25 @@ class Store:
             raise ValueError("范围不存在")
         return row
 
-    def enabled(self, site: dict, preview: bool = False) -> bool:
+    def enabled(self, site: dict, preview: bool = False, manual: bool = False) -> bool:
         return bool(
             self.read(
                 """SELECT 1 FROM sites JOIN scopes USING(site_key)
-          WHERE id=? AND NOT blocked AND epoch=? AND (enabled OR ?)""",
-                (site["id"], site["epoch"], preview),
+          WHERE id=? AND NOT blocked AND epoch=? AND (enabled OR ? OR (? AND paused_reason IS NULL))""",
+                (site["id"], site["epoch"], preview, manual),
             )
         )
 
-    def toggle(self, scope: int, blocked: bool | None, enabled: bool | None) -> None:
+    def toggle(
+        self, scope: int, blocked: bool | None, enabled: bool | None, job_limit: int | None = None
+    ) -> None:
         site = self.scope(scope)
         key = site["site_key"]
         with self.open(True) as db:
+            if job_limit is not None:
+                if not 1 <= job_limit <= 500:
+                    raise ValueError("每轮岗位数量应在 1 到 500 之间")
+                db.execute("UPDATE scopes SET job_limit=? WHERE id=?", (job_limit, scope))
             if blocked is not None and bool(site["blocked"]) != blocked:
                 db.execute(
                     "UPDATE sites SET blocked=?,epoch=epoch+1 WHERE site_key=?", (blocked, key)
@@ -231,7 +246,7 @@ class Store:
                 raise ValueError("画像版本已更新，请刷新")
             version = (latest or 0) + 1
             if activate:
-                db.execute("UPDATE profile_versions SET active=0 WHERE active")
+                db.execute("UPDATE profile_versions SET active=0 WHERE id=? AND active", (pid,))
             db.execute(
                 "INSERT INTO profile_versions VALUES(?,?,?,?,?,?)",
                 (
@@ -245,16 +260,17 @@ class Store:
             )
         return {"id": pid, "version": version}
 
-    def activate(self, pid: str | None, version: int | None) -> None:
+    def activate(self, pid: str | None, version: int | None, active: bool = True) -> None:
+        """同一画像同时只启用一个版本，各个方向可分别启停。"""
         with self.open(True) as db:
-            db.execute("UPDATE profile_versions SET active=0 WHERE active")
-            if (
-                pid
-                and not db.execute(
-                    "UPDATE profile_versions SET active=1 WHERE id=? AND version=? AND state='confirmed'",
-                    (pid, version),
-                ).rowcount
-            ):
+            if not pid:
+                raise ValueError("请选择画像")
+            if active:
+                db.execute("UPDATE profile_versions SET active=0 WHERE id=? AND active", (pid,))
+            if not db.execute(
+                "UPDATE profile_versions SET active=? WHERE id=? AND version=? AND state='confirmed'",
+                (active, pid, version),
+            ).rowcount:
                 raise ValueError("请选择已确认的画像版本")
 
     def erase(self, pid: str) -> None:
@@ -265,44 +281,68 @@ class Store:
             jobs = [
                 r[0]
                 for r in db.execute(
-                    """SELECT j.id FROM jobs j JOIN runs r ON r.id=j.first_run
-                JOIN batches b ON b.id=r.batch_id WHERE b.profile_id=?""",
-                    (pid,),
+                    """SELECT job_id FROM matches WHERE json_extract(result,'$.profile_id')=?
+                UNION SELECT j.id FROM jobs j JOIN runs r ON r.id=j.first_run
+                WHERE j.stage='needs_match' AND r.batch_id IN
+                (SELECT batch_id FROM batch_profiles GROUP BY batch_id HAVING count(*)=1 AND max(profile_id)=?)""",
+                    (pid, pid),
                 )
             ]
             self._cancel(db, jobs, True)
             db.execute(
-                "DELETE FROM matches WHERE batch_id IN (SELECT id FROM batches WHERE profile_id=?)",
+                "DELETE FROM matches WHERE json_extract(result,'$.profile_id')=?",
                 (pid,),
             )
 
     def batch(self) -> int:
+        """把本轮所有生效的画像版本固定在同一事务中。"""
         with self.open(True) as db:
-            p = db.execute("SELECT id,version FROM profile_versions WHERE active").fetchone() or (
-                None,
-                None,
+            batch = db.execute("INSERT INTO batches(started) VALUES(?)", (now(),)).lastrowid
+            db.execute(
+                """INSERT INTO batch_profiles SELECT ?,id,version
+                        FROM profile_versions WHERE active""",
+                (batch,),
             )
-            return db.execute(
-                "INSERT INTO batches(started,profile_id,profile_version) VALUES(?,?,?)", (now(), *p)
-            ).lastrowid
+            return batch
 
-    def begin_run(self, site: dict, batch: int) -> int:
+    def targets(self, batch: int | None = None) -> list[tuple[str, int, Profile]]:
+        """读取当前或批次对应的画像，跳过已删除版本。"""
+        rows = self.read(
+            """SELECT p.id,p.version,p.body FROM profile_versions p
+            WHERE p.state='confirmed' AND ((? IS NULL AND active) OR EXISTS(
+                SELECT 1 FROM batch_profiles b WHERE b.batch_id=? AND b.profile_id=p.id
+                AND b.profile_version=p.version)) ORDER BY p.rowid DESC""",
+            (batch, batch),
+        )
+        return [(r["id"], r["version"], Profile.model_validate_json(r["body"])) for r in rows]
+
+    def begin_run(self, site: dict, batch: int, manual: bool = False) -> int:
+        """登记来源同步，记录本次是否由用户手动发起。"""
         with self.open(True) as db:
             return db.execute(
-                """INSERT INTO runs(batch_id,scope,version,epoch,started,status)
-                VALUES(?,?,?,?,?,'running')""",
-                (batch, site["id"], site["version"], site["epoch"], now()),
+                """INSERT INTO runs(batch_id,scope,version,epoch,started,status,manual)
+                VALUES(?,?,?,?,?,'running',?)""",
+                (batch, site["id"], site["version"], site["epoch"], now(), manual),
             ).lastrowid
 
     def page(
-        self, site: dict, run: int, jobs: list[dict], page: int, total: int | None, final: bool
+        self,
+        site: dict,
+        run: int,
+        jobs: list[dict],
+        page: int,
+        total: int | None,
+        final: bool,
+        limited: bool = False,
     ) -> None:
         stamp = now()
         with self.open(True) as db:
             if not db.execute(
                 """SELECT 1 FROM scopes JOIN sites USING(site_key)
-                WHERE id=? AND enabled AND NOT blocked AND epoch=?""",
-                (site["id"], site["epoch"]),
+                WHERE id=? AND NOT blocked AND epoch=? AND EXISTS(
+                  SELECT 1 FROM runs r WHERE r.id=? AND r.scope=scopes.id AND r.status='running'
+                  AND (enabled OR (r.manual AND paused_reason IS NULL)) AND r.collected+?<=?)""",
+                (site["id"], site["epoch"], run, len(jobs), site["job_limit"]),
             ).fetchone():
                 raise ValueError("检查已取消")
             added = 0
@@ -354,14 +394,15 @@ class Store:
                     (site["id"], jid, site["cycle"]),
                 )
             db.execute(
-                "UPDATE runs SET pages=?,total=?,added=added+? WHERE id=?",
-                (page, total, added, run),
+                "UPDATE runs SET pages=?,total=?,added=added+?,collected=collected+?,limited=? WHERE id=?",
+                (page, total, added, len(jobs), limited, run),
             )
             if final:
-                db.execute(
-                    "UPDATE sightings SET missed=missed+1 WHERE scope=? AND cycle<>?",
-                    (site["id"], site["cycle"]),
-                )
+                if not limited:
+                    db.execute(
+                        "UPDATE sightings SET missed=missed+1 WHERE scope=? AND cycle<>?",
+                        (site["id"], site["cycle"]),
+                    )
                 db.execute(
                     "UPDATE scopes SET baseline=1,last_full=?,cursor=1,cycle=cycle+1 WHERE id=?",
                     (stamp, site["id"]),
@@ -372,12 +413,16 @@ class Store:
                     "UPDATE scopes SET cursor=max(cursor,?) WHERE id=?", (page + 1, site["id"])
                 )
 
-    def finish(self, run: int, page: int, error: str, pause: bool = False) -> None:
+    def finish(
+        self, run: int, page: int, error: str, pause: bool = False, cancelled: bool = False
+    ) -> None:
         with self.open(True) as db:
             db.execute(
-                "UPDATE runs SET status='partial',error=?,finished=? WHERE id=? AND status='running'",
-                (error, now(), run),
+                "UPDATE runs SET status=?,error=?,finished=? WHERE id=? AND status='running'",
+                ("cancelled" if cancelled else "partial", error, now(), run),
             )
+            if cancelled:
+                return
             db.execute("INSERT INTO import_issues VALUES(?,?,?)", (run, page, error))
             if pause:
                 db.execute(
@@ -401,9 +446,10 @@ class Store:
         blocked: bool = False,
         minimum: int = 0,
         job_id: int = 0,
+        scope: int = 0,
     ) -> list[dict]:
         rows = self.read(
-            """SELECT j.*,v.payload,m.result, s.blocked,
+            """SELECT j.*,v.payload,m.result,m.revision AS matched_revision,s.blocked,
             (SELECT CASE WHEN min(msg.status)=max(msg.status) THEN min(msg.status)
                          WHEN count(*)>0 THEN 'mixed' END
              FROM message_items i JOIN messages msg ON msg.id=i.message_id
@@ -413,6 +459,7 @@ class Store:
             JOIN job_versions v ON j.id=v.job_id AND v.revision=j.revision
             LEFT JOIN matches m ON m.job_id=j.id
             WHERE (? OR NOT s.blocked) AND (?='' OR s.site_key=?) AND (?=0 OR j.id=?)
+            AND (?=0 OR EXISTS(SELECT 1 FROM sightings WHERE scope=? AND job_id=j.id AND missed<2))
             AND (json_extract(v.payload,'$.title') LIKE ? OR json_extract(v.payload,'$.locations') LIKE ?)
             AND COALESCE(json_extract(m.result,'$.score'),0)>=?
             ORDER BY j.id DESC LIMIT ? OFFSET ?""",
@@ -422,6 +469,8 @@ class Store:
                 key,
                 job_id,
                 job_id,
+                scope,
+                scope,
                 f"%{search}%",
                 f"%{search}%",
                 minimum,
@@ -435,14 +484,58 @@ class Store:
             )
         return rows
 
+    def ranked(
+        self,
+        scope: int,
+        settings: Settings,
+        search: str,
+        minimum: int,
+        pid: str | None,
+        version: int | None,
+        offset: int,
+        blocked: bool,
+    ) -> dict:
+        """对来源内全部候选按当前筛选条件打分，排序后再分页，含首次静默收录的岗位。"""
+        self.scope(scope)
+        targets = self.targets() if not pid else [(pid, version, self.profile(pid, version))]
+        # 查看列表时以用户指定的最低分为准，微信的通知门槛不应隐藏岗位。
+        settings = settings.model_copy(update={"digest_min_score": 0})
+        ranked = []
+        rows = self.jobs(search, limit=-1, blocked=blocked, scope=scope)
+        for row in rows:
+            result = display_match(row, targets, settings)
+            score = result["score"]
+            if (pid and (result["tier"] == "excluded" or not score)) or (score or 0) < minimum:
+                continue
+            row["result"] = result
+            ranked.append(row)
+        ranked.sort(
+            key=lambda row: (
+                row["result"]["score"] if row["result"]["score"] is not None else -1,
+                row["payload"].get("updated_at") or "",
+                row["first_seen"],
+                -row["id"],
+            ),
+            reverse=True,
+        )
+        return {"total": len(ranked), "jobs": ranked[offset : offset + 20]}
+
     def waiting(self) -> list[dict]:
-        return self.read("""SELECT j.id,j.revision,v.payload,b.id AS batch,b.profile_id,b.profile_version
+        return self.read("""SELECT j.id,j.revision,v.payload,b.id AS batch
             FROM jobs j JOIN sites s USING(site_key) JOIN runs r ON r.id=j.first_run
             JOIN batches b ON b.id=r.batch_id JOIN job_versions v ON v.job_id=j.id AND v.revision=j.revision
             WHERE j.stage='needs_match' AND NOT s.blocked ORDER BY j.id""")
 
     def matched(self, item: dict, result: dict) -> None:
         with self.open(True) as db:
+            if (
+                result.get("profile_id")
+                and not db.execute(
+                    "SELECT 1 FROM profile_versions WHERE id=? AND version=? AND state!='erased'",
+                    (result["profile_id"], result["version"]),
+                ).fetchone()
+            ):
+                return
             if db.execute(
                 "UPDATE jobs SET stage=? WHERE id=? AND stage='needs_match' AND revision=?",
                 (

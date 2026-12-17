@@ -1,5 +1,6 @@
 """校验本机管理页面的请求并调用应用服务。"""
 
+import os
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,7 +15,8 @@ from pydantic import Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from . import ai
-from .matching import Profile, evaluate
+from .auth import COOKIE, LIFETIME, Auth, Credentials
+from .matching import Profile, display_match, evaluate
 from .materials import LIMIT, preview
 from .service import Service, error_message
 from .settings import ROOT, Input, Settings
@@ -29,13 +31,24 @@ class ProfileRef(Input):
     version: int | None = None
 
 
+class Activation(ProfileRef):
+    active: bool = True
+
+
 class EditProfile(ProfileRef):
     profile: Profile
     activate: bool = False
     draft: bool = False
 
 
+class Message(Input):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
 class Turn(Input):
+    current: Profile | None = None
+    history: list[Message] = Field(default_factory=list, max_length=12)
     text: str = Field(min_length=1, max_length=45000)
     reviewed: bool
     remote_confirmed: bool = False
@@ -43,6 +56,7 @@ class Turn(Input):
 
 
 class SiteChange(Input):
+    job_limit: int | None = Field(default=None, ge=1, le=500, strict=True)
     blocked: bool | None = None
     enabled: bool | None = None
 
@@ -71,6 +85,10 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
     service = Service(root)
     store = service.store
     token = secrets.token_urlsafe(32)
+    auth = Auth(root)
+    public_host = os.getenv("CAREER_WATCHDOG_PUBLIC_HOST", "").lower().strip()
+    public_paths = {"/", "/api/health", "/api/auth/state", "/static/login.js", "/static/style.css"}
+    login_paths = {"/api/auth/setup", "/api/auth/login"}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -86,18 +104,34 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
     async def local_boundary(request: Request, call_next):
         host = request.headers.get("host", "").lower()
         origin = request.headers.get("origin")
+        path = request.url.path
+        proxy = bool(
+            public_host
+            and host == public_host
+            and request.headers.get("x-forwarded-proto") == "https"
+        )
+        local = host.partition(":")[0] in {"127.0.0.1", "localhost"}
+        target = ("https://" if proxy else "http://") + host
         if (
-            host.split(":")[0] not in {"127.0.0.1", "localhost"}
-            or (origin and origin != "http://" + host)
+            (not local and not proxy)
+            or (origin and origin != target)
             or request.headers.get("sec-fetch-site") == "cross-site"
-            or (
-                request.method != "GET"
-                and not secrets.compare_digest(
-                    request.headers.get("x-career-watchdog-token", ""), token
-                )
-            )
         ):
-            return JSONResponse({"detail": "需要从本机管理页操作，请刷新"}, 403)
+            return JSONResponse({"detail": "请从正确的管理页地址访问"}, 403)
+        request.state.secure = proxy
+        request.state.session = request.cookies.get(COOKIE, "")
+        request.state.logged_in = auth.valid(request.state.session)
+        if path not in public_paths | login_paths and not request.state.logged_in:
+            return JSONResponse({"detail": "请先登录"}, 401)
+        if request.method != "GET":
+            if path in login_paths:
+                valid = request.headers.get("x-login-request") == "1"
+            else:
+                valid = secrets.compare_digest(
+                    request.headers.get("x-career-watchdog-token", "").encode(), token.encode()
+                )
+            if not valid:
+                return JSONResponse({"detail": "请刷新页面后再操作"}, 403)
         if int(request.headers.get("content-length", "0")) > LIMIT:
             return JSONResponse({"detail": "文件不能超过 10 MB"}, 413)
         result = await call_next(request)
@@ -119,8 +153,36 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
         return JSONResponse({"detail": error_message(exc)}, 400)
 
     @app.get("/")
-    def index():
-        return FileResponse(STATIC / "index.html")
+    def index(request: Request):
+        return FileResponse(STATIC / ("index.html" if request.state.logged_in else "login.html"))
+
+    @app.get("/api/auth/state")
+    def auth_state() -> dict:
+        return {"setup": not auth.path.exists()}
+
+    @app.post("/api/auth/setup")
+    @app.post("/api/auth/login")
+    def login(request: Request, credentials: Credentials) -> JSONResponse:
+        session = auth.sign_in(credentials, request.url.path == "/api/auth/setup")
+        response = JSONResponse({"ok": True})
+        response.set_cookie(
+            COOKIE,
+            session,
+            max_age=LIFETIME,
+            httponly=True,
+            samesite="strict",
+            secure=request.state.secure,
+        )
+        return response
+
+    @app.post("/api/auth/logout")
+    def logout(request: Request) -> JSONResponse:
+        auth.logout(request.state.session)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(
+            COOKIE, httponly=True, samesite="strict", secure=request.state.secure
+        )
+        return response
 
     @app.get("/api/health")
     def health():
@@ -143,8 +205,7 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
 
     @app.post("/api/model/test")
     def test_model():
-        ai.probe(service.settings.model)
-        return {"ok": True}
+        return service.probe()
 
     @app.post("/api/materials/preview")
     async def material(request: Request, ext: str, consent: bool = False):
@@ -163,15 +224,21 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
         model = service.settings.model
         if not turn.reviewed or turn.target != model.base_url + " · " + model.name:
             raise ValueError("请复核脱敏内容和当前服务地址")
-        return ai.draft(model, turn.text, turn.remote_confirmed)
+        return ai.draft(
+            model,
+            turn.text,
+            turn.remote_confirmed,
+            turn.current,
+            [m.model_dump() for m in turn.history],
+        )
 
     @app.post("/api/profiles")
     def save(edit: EditProfile):
         return store.save_profile(edit.profile, edit.id, edit.version, edit.activate, edit.draft)
 
     @app.post("/api/profiles/activate")
-    def activate(ref: ProfileRef):
-        store.activate(ref.id, ref.version)
+    def activate(ref: Activation):
+        store.activate(ref.id, ref.version, ref.active)
         return {"ok": True}
 
     @app.delete("/api/profiles/{pid}")
@@ -185,12 +252,44 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
 
     @app.patch("/api/scopes/{scope}")
     def change(scope: int, change: SiteChange):
-        store.toggle(scope, change.blocked, change.enabled)
+        store.toggle(scope, change.blocked, change.enabled, change.job_limit)
+        if change.blocked:
+            for site in store.sites():
+                if site["blocked"]:
+                    service.cancel(site["id"])
         return store.scope(scope)
 
     @app.post("/api/check")
     def check(scope: int | None = None):
-        return {"tasks": service.check(scope)}
+        return {"tasks": service.check(scope, manual=True)}
+
+    @app.post("/api/check/stop")
+    def stop_check(scope: int | None = None) -> dict:
+        return {"stopped": service.cancel(scope)}
+
+    @app.get("/api/check/progress")
+    def progress() -> dict:
+        return {
+            "progress": service.progress(),
+            "sites": store.sites(),
+            "tasks": service.recent_tasks(),
+        }
+
+    @app.get("/api/scopes/{scope}/jobs")
+    def scoped_jobs(
+        scope: int,
+        search: str = "",
+        minimum: int = 0,
+        profile: str | None = None,
+        version: int | None = None,
+        offset: int = 0,
+        blocked: bool = False,
+    ) -> dict:
+        if not 0 <= minimum <= 100 or offset < 0:
+            raise ValueError("请检查最低分和分页参数")
+        return store.ranked(
+            scope, service.settings, search[:100], minimum, profile, version, offset, blocked
+        )
 
     @app.post("/api/scopes/{scope}/verify", status_code=202)
     def verify(scope: int):
@@ -232,8 +331,19 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
 
     @app.get("/api/jobs")
     def jobs(
-        search: str = "", site: str = "", minimum: int = 0, offset: int = 0, blocked: bool = False
+        search: str = "",
+        site: str = "",
+        minimum: int = 0,
+        offset: int = 0,
+        blocked: bool = False,
+        recent: bool = False,
     ):
+        if recent:
+            targets = store.targets()
+            rows = store.jobs(limit=4)
+            for row in rows:
+                row["result"] = display_match(row, targets, service.settings)
+            return rows
         return store.jobs(search[:100], site, 40, max(0, offset), blocked, minimum)
 
     @app.get("/api/jobs/{jid}")

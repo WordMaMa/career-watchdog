@@ -6,7 +6,8 @@ CREATE TABLE IF NOT EXISTS scopes(
     id INTEGER PRIMARY KEY, site_key TEXT REFERENCES sites,
     url TEXT UNIQUE NOT NULL, label TEXT NOT NULL, enabled INTEGER DEFAULT 0,
     baseline INTEGER DEFAULT 0, cursor INTEGER DEFAULT 1, cycle INTEGER DEFAULT 1,
-    last_full TEXT, paused_reason TEXT
+    last_full TEXT, paused_reason TEXT,
+    job_limit INTEGER NOT NULL DEFAULT 50 CHECK(job_limit BETWEEN 1 AND 500)
 );
 CREATE TABLE IF NOT EXISTS adapter_versions(
     site_key TEXT REFERENCES sites, version INTEGER, state TEXT NOT NULL,
@@ -19,15 +20,20 @@ CREATE TABLE IF NOT EXISTS profile_versions(
     id TEXT, version INTEGER, body TEXT, state TEXT, created TEXT, active INTEGER DEFAULT 0,
     PRIMARY KEY(id,version), CHECK(active=0 OR state='confirmed')
 );
-CREATE UNIQUE INDEX IF NOT EXISTS active_profile ON profile_versions(active) WHERE active=1;
+CREATE UNIQUE INDEX IF NOT EXISTS active_profile_by_id ON profile_versions(id) WHERE active=1;
 CREATE TABLE IF NOT EXISTS batches(
-    id INTEGER PRIMARY KEY, started TEXT, profile_id TEXT, profile_version INTEGER,
+    id INTEGER PRIMARY KEY, started TEXT
+);
+CREATE TABLE IF NOT EXISTS batch_profiles(
+    batch_id INTEGER REFERENCES batches, profile_id TEXT, profile_version INTEGER,
+    PRIMARY KEY(batch_id,profile_id),
     FOREIGN KEY(profile_id,profile_version) REFERENCES profile_versions
 );
 CREATE TABLE IF NOT EXISTS runs(
     id INTEGER PRIMARY KEY, batch_id INTEGER REFERENCES batches, scope INTEGER REFERENCES scopes,
     version INTEGER, epoch INTEGER, started TEXT, finished TEXT, status TEXT, pages INTEGER DEFAULT 0,
-    total INTEGER, added INTEGER DEFAULT 0, error TEXT
+    total INTEGER, added INTEGER DEFAULT 0, error TEXT,
+    collected INTEGER DEFAULT 0, limited INTEGER DEFAULT 0, manual INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS jobs(
     id INTEGER PRIMARY KEY, site_key TEXT REFERENCES sites, external_id TEXT NOT NULL,
@@ -63,7 +69,8 @@ CREATE TABLE IF NOT EXISTS import_issues(
     run_id INTEGER REFERENCES runs, page INTEGER, error TEXT
 );
 CREATE INDEX IF NOT EXISTS run_scope ON runs(scope,id);
+CREATE INDEX IF NOT EXISTS job_scopes ON sightings(job_id,missed);
 CREATE INDEX IF NOT EXISTS jobs_stage ON jobs(stage);
 CREATE INDEX IF NOT EXISTS account_queue ON messages(account_id,status,next_attempt);
 CREATE INDEX IF NOT EXISTS items_message ON message_items(message_id);
-PRAGMA user_version=2;
+PRAGMA user_version=3;
