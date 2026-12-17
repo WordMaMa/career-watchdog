@@ -1,4 +1,4 @@
-"""Local state, transactional job identity and delivery history."""
+"""管理本地数据、岗位去重和投递记录。"""
 
 import hashlib
 import json
@@ -39,13 +39,31 @@ class Store:
             raise ValueError("数据库缺失，请恢复 data/jobs.sqlite3")
         with self.open() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA.read_text(encoding="utf8"))
+            self._initialize(db)
             db.execute(
                 "UPDATE runs SET status='partial',error='服务中断',finished=? WHERE status='running'",
                 (now(),),
             )
             db.execute("UPDATE messages SET status='unknown' WHERE status='sending'")
         marker.touch()
+
+    @staticmethod
+    def _initialize(db: sqlite3.Connection) -> None:
+        """在同一事务中迁移原通知，旧记录只归属于原微信。"""
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > 2:
+            raise ValueError("数据库版本较新，请升级应用")
+        schema = SCHEMA.read_text(encoding="utf8")
+        before = after = ""
+        if version == 1:
+            before = """ALTER TABLE messages ADD COLUMN account_id TEXT NOT NULL DEFAULT 'legacy';
+                DROP INDEX IF EXISTS items_message;
+                DROP INDEX IF EXISTS message_status;
+                ALTER TABLE message_items RENAME TO original_items;"""
+            after = """INSERT INTO message_items(job_id,message_id,part,account_id)
+                SELECT job_id,message_id,part,'legacy' FROM original_items;
+                DROP TABLE original_items;"""
+        db.executescript("BEGIN IMMEDIATE;\n" + before + schema + after + "COMMIT;")
 
     @contextmanager
     def open(self, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -153,9 +171,9 @@ class Store:
     def _cancel(db: sqlite3.Connection, jobs: list[int], erase: bool = False) -> None:
         db.execute("CREATE TEMP TABLE affected(id INTEGER PRIMARY KEY)")
         db.executemany("INSERT OR IGNORE INTO affected VALUES(?)", [(i,) for i in jobs])
-        rows = db.execute("""SELECT DISTINCT m.id,m.status FROM messages m JOIN message_items i ON i.message_id=m.id
+        rows = db.execute("""SELECT DISTINCT m.id,m.status,m.account_id FROM messages m JOIN message_items i ON i.message_id=m.id
             JOIN affected a ON i.job_id=a.id""").fetchall()
-        for mid, state in rows:
+        for mid, state, account_id in rows:
             if state in {"pending", "retry", "blocked", "review"}:
                 db.execute("UPDATE messages SET status='cancelled',body='' WHERE id=?", (mid,))
                 rest = db.execute(
@@ -166,12 +184,13 @@ class Store:
                 if rest:
                     body = f"【其他新增 {len(rest)} 岗】\n\n" + "\n\n".join(r[1] for r in rest)
                     new = db.execute(
-                        "INSERT INTO messages(client_id,body,status,created) VALUES(?,?,'pending',?)",
-                        (new_id(), body, now()),
+                        """INSERT INTO messages(client_id,body,status,created,account_id)
+                        VALUES(?,?,'pending',?,?)""",
+                        (new_id(), body, now(), account_id),
                     ).lastrowid
                     db.executemany(
-                        "UPDATE message_items SET message_id=? WHERE job_id=?",
-                        [(new, r[0]) for r in rest],
+                        "UPDATE message_items SET message_id=? WHERE job_id=? AND message_id=?",
+                        [(new, r[0], mid) for r in rest],
                     )
             if erase:
                 db.execute("UPDATE messages SET body='' WHERE id=?", (mid,))
@@ -384,12 +403,15 @@ class Store:
         job_id: int = 0,
     ) -> list[dict]:
         rows = self.read(
-            """SELECT j.*,v.payload,m.result, s.blocked, msg.status AS notification,
+            """SELECT j.*,v.payload,m.result, s.blocked,
+            (SELECT CASE WHEN min(msg.status)=max(msg.status) THEN min(msg.status)
+                         WHEN count(*)>0 THEN 'mixed' END
+             FROM message_items i JOIN messages msg ON msg.id=i.message_id
+             WHERE i.job_id=j.id) AS notification,
             EXISTS(SELECT 1 FROM sightings WHERE job_id=j.id AND missed<2) AS visible
             FROM jobs j JOIN sites s USING(site_key)
             JOIN job_versions v ON j.id=v.job_id AND v.revision=j.revision
-            LEFT JOIN matches m ON m.job_id=j.id LEFT JOIN message_items i ON i.job_id=j.id
-            LEFT JOIN messages msg ON msg.id=i.message_id
+            LEFT JOIN matches m ON m.job_id=j.id
             WHERE (? OR NOT s.blocked) AND (?='' OR s.site_key=?) AND (?=0 OR j.id=?)
             AND (json_extract(v.payload,'$.title') LIKE ? OR json_extract(v.payload,'$.locations') LIKE ?)
             AND COALESCE(json_extract(m.result,'$.score'),0)>=?
@@ -439,30 +461,86 @@ class Store:
             JOIN job_versions v ON v.job_id=j.id AND v.revision=m.revision JOIN sites s ON s.site_key=j.site_key
             WHERE j.stage='ready' AND NOT s.blocked ORDER BY m.batch_id,json_extract(m.result,'$.score') DESC""")
 
+    def accounts(self) -> list[dict]:
+        """读取账号显示信息和推送开关。"""
+        return self.read("SELECT id,label,enabled FROM wechat_accounts ORDER BY rowid")
+
+    def save_account(self, account_id: str, label: str, enabled: bool) -> None:
+        """停用后取消未发出的通知，保留历史记录和需要人工核实的结果。"""
+        with self.open(True) as db:
+            if db.execute(
+                "SELECT 1 FROM wechat_accounts WHERE label=? AND id<>?", (label, account_id)
+            ).fetchone():
+                raise ValueError("账号名称已存在，请换一个名称")
+            previous = db.execute(
+                "SELECT enabled FROM wechat_accounts WHERE id=?", (account_id,)
+            ).fetchone()
+            db.execute(
+                """INSERT INTO wechat_accounts(id,label,enabled) VALUES(?,?,?)
+                ON CONFLICT(id) DO UPDATE SET label=excluded.label,enabled=excluded.enabled""",
+                (account_id, label, enabled),
+            )
+            if previous and previous["enabled"] and not enabled:
+                db.execute(
+                    """UPDATE messages SET status='cancelled',body='' WHERE account_id=?
+                    AND status IN ('pending','blocked','retry')""",
+                    (account_id,),
+                )
+
+    def remove_account(self, account_id: str) -> None:
+        """移除账号时仅取消该账号尚未发出的通知。"""
+        with self.open(True) as db:
+            if db.execute(
+                "SELECT 1 FROM messages WHERE account_id=? AND status='sending'", (account_id,)
+            ).fetchone():
+                raise ValueError("该账号正在发送通知，请稍后再移除")
+            db.execute(
+                """UPDATE messages SET status='cancelled',body='' WHERE account_id=?
+                AND status IN ('pending','blocked','retry')""",
+                (account_id,),
+            )
+            db.execute("DELETE FROM wechat_accounts WHERE id=?", (account_id,))
+
     def enqueue(self, body: str, parts: list[tuple[int, str]]) -> None:
+        """在岗位入队事务中固定接收人，每个接收人使用独立的回执和重试状态。"""
         with self.open(True) as db:
             if not all(
                 db.execute("SELECT 1 FROM jobs WHERE id=? AND stage='ready'", (jid,)).fetchone()
                 for jid, _ in parts
             ):
                 return
-            mid = db.execute(
-                "INSERT INTO messages(client_id,body,status,created) VALUES(?,?,'pending',?)",
-                (new_id(), body, now()),
-            ).lastrowid
-            for jid, part in parts:
-                db.execute("INSERT INTO message_items VALUES(?,?,?)", (jid, mid, part))
-                db.execute("UPDATE jobs SET stage='queued' WHERE id=?", (jid,))
+            recipients = db.execute("SELECT id FROM wechat_accounts WHERE enabled=1").fetchall()
+            stamp = now()
+            for (account_id,) in recipients:
+                mid = db.execute(
+                    """INSERT INTO messages(client_id,body,status,created,account_id)
+                    VALUES(?,?,'pending',?,?)""",
+                    (new_id(), body, stamp, account_id),
+                ).lastrowid
+                db.executemany(
+                    "INSERT INTO message_items(job_id,message_id,part,account_id) VALUES(?,?,?,?)",
+                    [(jid, mid, part, account_id) for jid, part in parts],
+                )
+            stage = "queued" if recipients else "skipped"
+            db.executemany("UPDATE jobs SET stage=? WHERE id=?", [(stage, jid) for jid, _ in parts])
 
-    def claim(self, connected: bool) -> dict | None:
+    def claim(self, account_id: str, connected: bool) -> dict | None:
+        """领取指定账号的下一条通知，发送前在事务内复核开关。"""
         with self.open(True) as db:
+            if not db.execute(
+                "SELECT 1 FROM wechat_accounts WHERE id=? AND enabled=1", (account_id,)
+            ).fetchone():
+                return None
             if not connected:
-                db.execute("UPDATE messages SET status='blocked' WHERE status='pending'")
+                db.execute(
+                    "UPDATE messages SET status='blocked' WHERE account_id=? AND status='pending'",
+                    (account_id,),
+                )
                 return None
             row = db.execute(
-                """SELECT * FROM messages WHERE status IN ('pending','retry','blocked')
+                """SELECT * FROM messages WHERE account_id=? AND status IN ('pending','retry','blocked')
                 AND (next_attempt IS NULL OR next_attempt<=?) ORDER BY id LIMIT 1""",
-                (now(),),
+                (account_id, now()),
             ).fetchone()
             if not row:
                 return None
@@ -474,5 +552,5 @@ class Store:
     def stats(self) -> dict:
         return self.read("""SELECT (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked) AS jobs,
          (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked AND stage!='baseline' AND datetime(first_seen)>=datetime('now','-24 hours')) AS recent,
-         (SELECT count(*) FROM messages WHERE status NOT IN ('cancelled','accepted')) AS pending,
+         (SELECT count(*) FROM messages m JOIN wechat_accounts a ON a.id=m.account_id WHERE a.enabled AND m.status NOT IN ('cancelled','accepted')) AS pending,
          (SELECT count(*) FROM matches WHERE json_extract(result,'$.tier')='solo') AS high""")[0]

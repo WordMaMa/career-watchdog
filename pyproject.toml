@@ -30,4 +30,4 @@ line-length = 100
 extend-exclude = ["docs", "adapters/generated", "data"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "G", "N801", "N802", "N803", "N805", "W291", "W292", "W293"]

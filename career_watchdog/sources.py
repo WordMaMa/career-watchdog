@@ -1,4 +1,4 @@
-"""Read public job pages using bounded, declarative selectors."""
+"""按声明式规则读取公开招聘页面。"""
 
 import ipaddress
 import os
@@ -115,7 +115,7 @@ ASSETS = {
 
 
 class Restricted(ValueError):
-    """An access restriction must stop this source."""
+    """遇到访问限制时必须暂停当前来源。"""
 
 
 def detail_url(url: str, host: str) -> str:

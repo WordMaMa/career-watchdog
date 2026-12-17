@@ -2,26 +2,26 @@ repos:
   - repo: local
     hooks:
       - id: check-layout
-        name: Check tracked files and naming
+        name: 检查文件范围、中文日志和注释
         entry: python .agent/harness.py
         language: system
         pass_filenames: false
         always_run: true
       - id: lint
-        name: Ruff lint
-        entry: python -m ruff check
+        name: Ruff 代码检查
+        entry: python .agent/harness.py --tool ruff check
         language: system
         types: [python]
         exclude: ^docs/
       - id: format
-        name: Ruff format
-        entry: python -m ruff format --check
+        name: Ruff 格式检查
+        entry: python .agent/harness.py --tool ruff format --check
         language: system
         types: [python]
         exclude: ^docs/
       - id: test
-        name: Offline unit tests
-        entry: python -m pytest
+        name: 离线单元测试
+        entry: python .agent/harness.py --tool pytest
         language: system
         pass_filenames: false
         always_run: true

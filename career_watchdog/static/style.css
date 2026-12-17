@@ -572,8 +572,45 @@ pre {
   color: var(--accent);
   font-weight: bold;
 }
+.wechat-account {
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  overflow-wrap: anywhere;
+}
+.wechat-account .tools {
+  margin-top: 12px;
+}
+.push-toggle {
+  border: none;
+  padding: 5px 0;
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.push-toggle i {
+  display: flex;
+  width: 34px;
+  background: #98a6b9;
+  padding: 3px;
+  border-radius: 12px;
+}
+.push-toggle i::after {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+}
+.push-toggle[aria-checked="true"] {
+  color: var(--accent);
+}
+.push-toggle[aria-checked="true"] i {
+  background: var(--accent);
+  justify-content: flex-end;
+}
 .qr {
-  width: 200px;
+  width: min(100%, 220px);
   display: block;
   margin: auto;
 }

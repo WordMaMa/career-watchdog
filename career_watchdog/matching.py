@@ -1,4 +1,4 @@
-"""Deterministic profile scoring. No I/O or model access."""
+"""根据求职画像和岗位信息计算匹配度。"""
 
 from typing import Self
 

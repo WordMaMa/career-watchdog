@@ -1,4 +1,4 @@
-"""One structured, purpose-scoped model call per request."""
+"""按授权用途请求结构化模型输出。"""
 
 import json
 import os
@@ -27,6 +27,18 @@ def ask(
         purpose not in config.remote_purposes or (purpose == "profile" and not confirmed)
     ):
         raise ValueError("尚未授权该用途的远程模型请求")
+    return _complete(config, instruction, payload)
+
+
+def probe(config: ModelConfig) -> None:
+    """仅发送固定问候，不读取任何用户材料和岗位数据。"""
+    if not config.enabled:
+        raise ValueError("请先在设置中启用模型")
+    if _complete(config, '仅返回 {"ok":true}', {"message": "hello"}).get("ok") is not True:
+        raise ValueError("模型已响应，但没有返回预期结果")
+
+
+def _complete(config: ModelConfig, instruction: str, payload: dict) -> dict:
     headers = {}
     key = os.environ.get("CAREER_WATCHDOG_API_KEY")
     if key:
@@ -34,6 +46,7 @@ def ask(
     body = {
         "model": config.name,
         "temperature": 0,
+        "stream": False,
         "messages": [
             {
                 "role": "system",
@@ -56,6 +69,17 @@ def ask(
         parsed = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", output))
         if isinstance(parsed, dict):
             return parsed
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        reason = {
+            401: "请核对本机密钥",
+            402: "请核对服务余额",
+            403: "请核对服务访问权限",
+            429: "请求过于频繁，请稍后重试",
+        }.get(code, "请核对服务地址和模型名称")
+        raise ValueError(f"模型服务返回 {code}，{reason}") from None
+    except httpx.TimeoutException:
+        raise ValueError("模型请求超时，请稍后重试或调高超时时间") from None
     except (ValueError, IndexError, KeyError, TypeError, AttributeError, httpx.HTTPError):
         pass
     raise ValueError("模型连接失败或返回格式无效，请检查地址、模型和授权")

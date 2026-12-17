@@ -1,4 +1,4 @@
-"""Local HTTP boundary. Only confirmed, typed requests enter application services."""
+"""校验本机管理页面的请求并调用应用服务。"""
 
 import secrets
 from contextlib import asynccontextmanager
@@ -52,6 +52,15 @@ class Build(Input):
     url: str = Field(default="", max_length=2048)
     company: str = Field(default="", max_length=70)
     focus: str = Field(min_length=1, max_length=500)
+
+
+class AccountName(Input):
+    label: str = Field(min_length=1, max_length=40)
+
+
+class AccountChange(Input):
+    label: str | None = Field(default=None, min_length=1, max_length=40)
+    enabled: bool | None = Field(default=None, strict=True)
 
 
 class Code(Input):
@@ -134,17 +143,7 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
 
     @app.post("/api/model/test")
     def test_model():
-        model = service.settings.model
-        allowed = model.remote_purposes
-        if model.remote and not allowed:
-            raise ValueError("请先允许一种远程用途")
-        ai.ask(
-            model,
-            allowed[0] if allowed else "profile",
-            '返回 {"ok":true}',
-            {"message": "hello"},
-            True,
-        )
+        ai.probe(service.settings.model)
         return {"ok": True}
 
     @app.post("/api/materials/preview")
@@ -254,7 +253,10 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
     @app.get("/api/messages")
     def messages():
         return store.read(
-            "SELECT id,created,body,status,attempts,accepted FROM messages WHERE status!='cancelled' ORDER BY id DESC LIMIT 100"
+            """SELECT m.id,m.created,m.body,m.status,m.attempts,m.accepted,m.account_id,
+            coalesce(a.label,'已移除账号') AS account_label, coalesce(a.enabled,0) AS enabled
+            FROM messages m LEFT JOIN wechat_accounts a ON a.id=m.account_id
+            WHERE m.status!='cancelled' ORDER BY m.id DESC LIMIT 100"""
         )
 
     @app.post("/api/messages/{mid}/{action}")
@@ -262,9 +264,12 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
         with store.open(True) as db:
             if not db.execute(
                 """SELECT 1 FROM messages WHERE id=? AND body!='' AND status IN ('unknown','review')
-                AND NOT EXISTS(SELECT 1 FROM message_items i JOIN jobs j ON j.id=i.job_id JOIN sites s USING(site_key)
-                WHERE i.message_id=? AND (s.blocked OR j.stage='suppressed'))""",
-                (mid, mid),
+                AND (?='received' OR (
+                    EXISTS(SELECT 1 FROM wechat_accounts a WHERE a.id=messages.account_id AND a.enabled)
+                    AND NOT EXISTS(SELECT 1 FROM message_items i JOIN jobs j ON j.id=i.job_id JOIN sites s USING(site_key)
+                    WHERE i.message_id=messages.id AND (s.blocked OR j.stage='suppressed'))
+                ))""",
+                (mid, action),
             ).fetchone():
                 raise ValueError("消息已处理或不可重发")
             db.execute(
@@ -277,29 +282,54 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
             )
         return {"ok": True}
 
-    @app.post("/api/wechat/bind")
-    def bind():
+    @app.get("/api/wechat/accounts")
+    def accounts() -> dict:
+        return service.channel.status()
+
+    @app.post("/api/wechat/accounts", status_code=201)
+    def add_account(data: AccountName) -> dict:
+        return {"id": service.channel.add(data.label)}
+
+    @app.patch("/api/wechat/accounts/{account_id}")
+    def change_account(account_id: str, data: AccountChange) -> dict:
+        service.channel.update(account_id, data.label, data.enabled)
+        return {"ok": True}
+
+    @app.delete("/api/wechat/accounts/{account_id}")
+    def remove_account(account_id: str) -> dict:
+        service.channel.remove(account_id)
+        return {"ok": True}
+
+    @app.post("/api/wechat/accounts/{account_id}/bind", status_code=202)
+    def bind(account_id: str) -> dict:
+        service.channel.get(account_id)
         return {
             "task_id": service.submit(
-                "绑定微信", "wechat", lambda: service.channel.bind(service.stop)
+                "绑定微信", "wechat:" + account_id, lambda: service.channel.bind(account_id)
             )
         }
 
-    @app.post("/api/wechat/verify")
-    def code(code: Code):
-        service.channel.code = code.code
+    @app.post("/api/wechat/accounts/{account_id}/cancel")
+    def cancel_binding(account_id: str) -> dict:
+        service.channel.get(account_id).cancel()
         return {"ok": True}
 
-    @app.post("/api/wechat/confirm")
-    def confirm():
-        service.channel.confirm()
+    @app.post("/api/wechat/accounts/{account_id}/verify")
+    def code(account_id: str, code: Code) -> dict:
+        service.channel.get(account_id).verify(code.code)
         return {"ok": True}
 
-    @app.post("/api/notifications/test")
-    def send_test():
-        if not service.channel.ready:
-            raise ValueError("请确认绑定并从本人微信发送一条消息")
-        state, _ = service.channel.send("求职雷达 · 这是一条本人主动触发的测试通知。", new_id())
+    @app.post("/api/wechat/accounts/{account_id}/confirm")
+    def confirm(account_id: str) -> dict:
+        service.channel.get(account_id).confirm()
+        return {"ok": True}
+
+    @app.post("/api/wechat/accounts/{account_id}/test")
+    def send_test(account_id: str) -> dict:
+        channel = service.channel.get(account_id)
+        if not channel.enabled or not channel.ready:
+            raise ValueError("请先确认接收人、建立会话并开启推送")
+        state, _ = channel.send("求职雷达 · 这是一条本人主动触发的测试通知。", new_id())
         return {"status": state}
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")

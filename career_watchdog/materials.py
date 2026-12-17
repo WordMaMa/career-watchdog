@@ -1,4 +1,4 @@
-"""Local-only document extraction in a disposable worker."""
+"""在独立的本机进程中解析求职材料。"""
 
 import io
 import os

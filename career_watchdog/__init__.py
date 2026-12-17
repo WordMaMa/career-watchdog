@@ -1,1 +1,1 @@
-"""Career Watchdog local service."""
+"""求职雷达本地服务。"""

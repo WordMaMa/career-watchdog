@@ -1,10 +1,13 @@
-"""Single-person WeChat channel. Only new, locally confirmed bindings are used."""
+"""管理单个微信 ClawBot 的绑定、会话和消息收发。"""
 
 import base64
 import io
+import json
+import logging
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,6 +16,7 @@ import qrcode
 
 from .settings import save_json
 
+LOG = logging.getLogger(__name__)
 WECHAT = "https://ilinkai.weixin.qq.com"
 INFO = {"channel_version": "2.4.10", "bot_agent": "OpenClaw"}
 
@@ -47,131 +51,261 @@ def request(
 
 
 class WeChat:
-    def __init__(self, root: Path):
-        import json
+    """一个账号对应一组凭证、一个二维码流程和一个独立的长轮询。"""
 
-        self.file = root / "data/wechat/state.json"
-        self.account = (
-            json.loads(self.file.read_text(encoding="utf8")) if self.file.exists() else {}
-        )
-        self.stage = "已绑定" if self.account else "未绑定"
+    def __init__(self, file: Path, label: str, enabled: bool) -> None:
+        self.file = file
+        self.label = label
+        self.enabled = enabled
+        self.stage = "待扫码绑定"
+        self.error = ""
+        self.account = {}
+        if file.exists():
+            try:
+                saved = json.loads(file.read_text(encoding="utf8"))
+                if not isinstance(saved, dict) or not all(
+                    isinstance(saved.get(key), str) and saved[key]
+                    for key in ("token", "user", "base")
+                ):
+                    raise ValueError("凭证不完整")
+                self.account = saved
+            except (OSError, ValueError) as exc:
+                self.error = "本机凭证无法读取，请恢复备份或移除后重新添加"
+                LOG.warning("微信凭证读取失败，异常类型 %s", type(exc).__name__)
         self.image = ""
         self.code = ""
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.binding = False
+        self.cancelled = threading.Event()
+        self.removed = False
 
     @property
     def ready(self) -> bool:
-        return bool(
-            self.account.get("context")
-            and self.account.get("confirmed")
-            and not self.binding
-            and not self.account.get("invalid")
-        )
+        """仅在接收人已确认且会话可用时允许发送。"""
+        with self.lock:
+            return bool(
+                self.account.get("token")
+                and self.account.get("user")
+                and self.account.get("context")
+                and self.account.get("confirmed")
+                and not self.binding
+                and not self.removed
+                and not self.account.get("invalid")
+            )
 
     def status(self) -> dict:
-        return dict(
-            stage=self.stage,
-            image=self.image,
-            bound=bool(self.account),
-            confirmed=bool(self.account.get("confirmed")),
-            ready=self.ready,
-            binding=self.binding,
-        )
+        """只返回管理页面需要的公开状态。"""
+        with self.lock:
+            stage = self.stage
+            if not self.binding and self.account:
+                if self.account.get("invalid"):
+                    stage = "凭证失效，请重新绑定"
+                elif not self.account.get("confirmed"):
+                    stage = "已扫码，请确认接收人"
+                elif not self.ready:
+                    stage = "请用此微信给 ClawBot 发一条消息"
+                else:
+                    stage = "会话就绪"
+            return dict(
+                label=self.label,
+                enabled=self.enabled,
+                stage=stage,
+                error=self.error,
+                image=self.image,
+                bound=bool(self.account),
+                invalid=bool(self.account.get("invalid")),
+                confirmed=bool(self.account.get("confirmed")),
+                ready=self.ready,
+                binding=self.binding,
+                needs_code=self.binding and self.stage == "请输入手机验证码",
+            )
 
     def confirm(self) -> None:
+        """确认当前扫码的微信接收人。"""
         with self.lock:
-            if not self.account or self.binding:
+            if not self.account or self.binding or self.removed or self.account.get("invalid"):
                 raise ValueError("请先扫码绑定")
-            self.account["confirmed"] = True
-            save_json(self.file, self.account)
+            self.save_credentials({**self.account, "confirmed": True})
 
-    def bind(self, stop: threading.Event) -> None:
-        self.binding = True
-        self.stage = "申请二维码"
+    def save_credentials(self, account: dict) -> None:
+        """原子写入本机凭证，更新内存快照，避免轮询覆盖后续绑定。"""
+        with self.lock:
+            save_json(self.file, account)
+            self.account = account
+
+    def verify(self, code: str) -> None:
+        """验证码只交给当前正在等待的扫码流程。"""
+        with self.lock:
+            if (
+                not self.binding
+                or self.cancelled.is_set()
+                or self.stage != "请输入手机验证码"
+                or self.code
+            ):
+                raise ValueError("当前账号未等待验证码")
+            self.code = code
+
+    def cancel(self) -> None:
+        """取消当前扫码，收到迟到的确认也不再写入凭证。"""
+        with self.lock:
+            if self.binding:
+                self.cancelled.set()
+                self.image = ""
+                self.stage = "正在取消绑定"
+
+    def bind(self, stop: threading.Event, accept: Callable[[dict], None]) -> None:
+        """扫码完成后由账号管理器核对接收人，再保存凭证。"""
+        with self.lock:
+            if self.binding or self.removed:
+                raise ValueError("当前账号无法开始绑定")
+            if not self.account and self.file.exists():
+                raise ValueError("请先恢复凭证或移除后重新添加")
+            self.error = ""
+            self.cancelled.clear()
+            self.binding = True
+            self.stage = "正在申请二维码"
         try:
             qr = request(
                 WECHAT, "get_bot_qrcode", {"local_token_list": []}, params={"bot_type": "3"}
             )
             output = io.BytesIO()
             qrcode.make(qr["qrcode_img_content"]).save(output, format="PNG")
-            self.image = "data:image/png;base64," + base64.b64encode(output.getvalue()).decode()
-            self.stage = "请使用本人微信扫码"
+            with self.lock:
+                if self.cancelled.is_set() or stop.is_set():
+                    return
+                self.image = "data:image/png;base64," + base64.b64encode(output.getvalue()).decode()
+                self.stage = "请使用本人微信扫码"
             deadline = time.monotonic() + 480
             target = WECHAT
             params = {"qrcode": qr["qrcode"]}
-            while time.monotonic() < deadline and not stop.wait(1):
+            while time.monotonic() < deadline and not stop.is_set() and not self.cancelled.wait(1):
                 try:
                     data = request(target, "get_qrcode_status", params=params)
                 except httpx.TimeoutException:
                     continue
+                if self.cancelled.is_set() or stop.is_set():
+                    break
                 stage = data.get("status")
                 if stage == "scaned_but_redirect":
                     target = "https://" + data["redirect_host"]
                 elif stage == "scaned":
+                    params.pop("verify_code", None)
                     self.stage = "请在手机上确认"
                 elif stage == "need_verifycode":
-                    self.stage = "请输入手机验证码"
-                    while not self.code and time.monotonic() < deadline and not stop.wait(0.5):
-                        pass
-                    params["verify_code"], self.code = self.code, ""
+                    with self.lock:
+                        self.stage = "请输入手机验证码"
+                    while (
+                        time.monotonic() < deadline
+                        and not stop.is_set()
+                        and not self.cancelled.wait(0.5)
+                    ):
+                        with self.lock:
+                            if self.code:
+                                params["verify_code"], self.code = self.code, ""
+                                self.stage = "正在核验验证码"
+                                break
+                    else:
+                        break
                 elif stage == "confirmed":
                     user = data.get("ilink_user_id")
                     if not user or not data.get("bot_token"):
                         raise ValueError("无法核验接收人")
-                    with self.lock:
-                        if self.account and self.account["user"] != user:
-                            raise ValueError("接收人与原绑定不同")
-                        self.account = {
+                    accept(
+                        {
                             "token": data["bot_token"],
                             "base": data.get("baseurl") or WECHAT,
                             "user": user,
+                            "bot": data.get("ilink_bot_id", ""),
                         }
-                        save_json(self.file, self.account)
+                    )
                     self.stage = "已绑定"
                     return
                 elif stage in {"expired", "verify_code_blocked", "binded_redirect"}:
                     break
-            raise ValueError("二维码失效或账号已绑定")
+            if not self.cancelled.is_set() and not stop.is_set():
+                raise ValueError("二维码失效或账号已绑定，请重试")
+        except Exception as exc:
+            self.error = (
+                str(exc)
+                if type(exc) is ValueError
+                and str(exc)
+                in {
+                    "该微信已绑定其他账号",
+                    "请使用原微信重新绑定",
+                    "无法核验接收人",
+                    "二维码失效或账号已绑定，请重试",
+                }
+                else "绑定未完成，请重试"
+            )
+            raise
         finally:
-            self.binding = False
-            self.image = ""
-            self.code = ""
-            if self.stage != "已绑定":
-                self.stage = "绑定未完成，请重试"
+            with self.lock:
+                self.binding = False
+                self.image = ""
+                self.code = ""
+                if self.cancelled.is_set():
+                    self.stage = "已取消绑定"
+                elif not self.account:
+                    self.stage = "待扫码绑定"
 
     def listen(self, stop: threading.Event) -> None:
+        """轮询当前账号，丢弃重新绑定或移除前发起的请求结果。"""
         while not stop.wait(1):
-            a = self.account
-            if not a or a.get("invalid") or self.binding:
-                continue
+            with self.lock:
+                if self.removed:
+                    return
+                current = self.account
+                if (
+                    not current
+                    or current.get("invalid")
+                    or self.binding
+                    or (not self.enabled and self.ready)
+                ):
+                    continue
             try:
                 data = request(
-                    a["base"],
+                    current["base"],
                     "getupdates",
-                    dict(get_updates_buf=a.get("cursor", ""), base_info=INFO),
-                    a["token"],
+                    dict(get_updates_buf=current.get("cursor", ""), base_info=INFO),
+                    current["token"],
                 )
                 with self.lock:
-                    if self.account is not a:
+                    if self.account is not current or self.removed or self.binding:
                         continue
+                    updated = current.copy()
                     if "-14" in (str(data.get("ret")), str(data.get("errcode"))):
-                        a["invalid"] = True
-                        self.stage = "绑定失效"
+                        updated["invalid"] = True
                     elif all(data.get(k) in (None, 0, "0") for k in ("ret", "errcode")):
-                        for m in data.get("msgs", []):
-                            if m.get("from_user_id") == a["user"] and m.get("context_token"):
-                                a["context"] = m["context_token"]
+                        for message in data.get("msgs", []):
+                            if message.get("from_user_id") == current["user"] and message.get(
+                                "context_token"
+                            ):
+                                updated["context"] = message["context_token"]
                         if data.get("get_updates_buf"):
-                            a["cursor"] = data["get_updates_buf"]
-                    save_json(self.file, a)
-            except Exception:
+                            updated["cursor"] = data["get_updates_buf"]
+                    else:
+                        raise ValueError("微信暂时无法接收消息")
+                    if updated != current:
+                        self.save_credentials(updated)
+            except httpx.TimeoutException:
+                continue
+            except (
+                httpx.HTTPError,
+                ValueError,
+                OSError,
+                KeyError,
+                TypeError,
+                AttributeError,
+            ) as exc:
+                LOG.warning("微信会话同步失败，异常类型 %s", type(exc).__name__)
                 stop.wait(10)
 
     def send(self, body: str, client_id: str) -> tuple[str, str]:
-        a = self.account
-        if not self.ready:
-            return "blocked", ""
+        """发送前复核此账号开关，结果不确定时留给用户确认。"""
+        with self.lock:
+            if not self.enabled or not self.ready:
+                return "blocked", ""
+            a = self.account
         message = dict(
             from_user_id="",
             to_user_id=a["user"],
@@ -187,12 +321,11 @@ class WeChat:
                 return "accepted", str(res.get("message_id") or res.get("msg_id") or "")
             if "-14" in (str(res.get("ret")), str(res.get("errcode"))):
                 with self.lock:
-                    a["invalid"] = True
-                    self.stage = "绑定失效"
-                    save_json(self.file, a)
+                    if not self.removed and self.account.get("token") == a["token"]:
+                        self.save_credentials({**self.account, "invalid": True})
                 return "blocked", ""
         except (httpx.ConnectError, httpx.ConnectTimeout):
             return "retry", ""
-        except Exception:
-            pass
+        except (httpx.HTTPError, ValueError, OSError, AttributeError) as exc:
+            LOG.warning("微信投递结果待核实，异常类型 %s", type(exc).__name__)
         return "unknown", ""

@@ -1,4 +1,4 @@
-"""Manage recurring and manual work without blocking web requests."""
+"""编排定时任务和手动任务，避免阻塞管理页面。"""
 
 import json
 import logging
@@ -9,9 +9,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import ai
+from .accounts import Accounts
 from .builder import Builder
-from .channel import WeChat
-from .delivery import deliver, queue
+from .delivery import queue
 from .matching import evaluate
 from .settings import Settings, save_json, settings_at
 from .sources import (
@@ -43,13 +43,13 @@ class Service:
         self.settings = settings_at(root)
         self.store = Store(root)
         self.builder = Builder(self.store, root)
-        self.channel = WeChat(root)
+        self.stop = threading.Event()
+        self.channel = Accounts(root, self.store, self.stop)
         for key, (company, label, url, rules) in BUILTINS.items():
             self.store.register(key, company, public_url(url), url, label, rules.model_dump())
         self.tasks = {}
         self.lock = threading.RLock()
         self.process_lock = threading.Lock()
-        self.stop = threading.Event()
         self.next_run = self.next_slot()
 
     def next_slot(self) -> int:
@@ -98,10 +98,10 @@ class Service:
             try:
                 result = action()
                 task.update(status="complete", message="已完成", result=result)
-                LOG.info("task_complete id=%s", task_id)
+                LOG.info("任务完成，任务编号 %s", task_id)
             except Exception as exc:
                 task.update(status="failed", message=error_message(exc))
-                LOG.warning("task_failed id=%s type=%s", task_id, type(exc).__name__)
+                LOG.warning("任务失败，任务编号 %s，异常类型 %s", task_id, type(exc).__name__)
 
         threading.Thread(target=worker, daemon=True).start()
         return task_id
@@ -212,16 +212,16 @@ class Service:
                         if any(s["enabled"] and not s["blocked"] for s in self.store.sites()):
                             self.check()
                 except Exception as exc:
-                    LOG.warning("schedule %s", type(exc).__name__)
+                    LOG.warning("定时检查失败，异常类型 %s", type(exc).__name__)
 
         def outgoing() -> None:
             while not self.stop.is_set():
                 try:
                     self.process()
-                    deliver(self.store, self.channel)
                 except Exception as exc:
-                    LOG.warning("delivery %s", type(exc).__name__)
+                    LOG.warning("处理岗位通知失败，异常类型 %s", type(exc).__name__)
                 self.stop.wait(5)
 
-        for func in (schedule, outgoing, lambda: self.channel.listen(self.stop)):
+        self.channel.start()
+        for func in (schedule, outgoing):
             threading.Thread(target=func, daemon=True).start()

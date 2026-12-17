@@ -1,4 +1,3 @@
-BEGIN;
 CREATE TABLE IF NOT EXISTS sites(
     site_key TEXT PRIMARY KEY, company TEXT NOT NULL, host TEXT UNIQUE NOT NULL,
     blocked INTEGER DEFAULT 0, epoch INTEGER DEFAULT 0, builtin INTEGER DEFAULT 0
@@ -48,19 +47,23 @@ CREATE TABLE IF NOT EXISTS matches(
     batch_id INTEGER REFERENCES batches, result TEXT CHECK(json_valid(result)),
     FOREIGN KEY(job_id,revision) REFERENCES job_versions
 );
+CREATE TABLE IF NOT EXISTS wechat_accounts(
+    id TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS messages(
+    account_id TEXT NOT NULL,
     id INTEGER PRIMARY KEY, client_id TEXT UNIQUE, body TEXT, status TEXT, created TEXT,
     attempts INTEGER DEFAULT 0, next_attempt TEXT, receipt TEXT, accepted TEXT
 );
 CREATE TABLE IF NOT EXISTS message_items(
-    job_id INTEGER PRIMARY KEY REFERENCES jobs, message_id INTEGER REFERENCES messages, part TEXT
+    job_id INTEGER NOT NULL REFERENCES jobs, message_id INTEGER NOT NULL REFERENCES messages,
+    part TEXT, account_id TEXT NOT NULL, PRIMARY KEY(job_id,account_id)
 );
 CREATE TABLE IF NOT EXISTS import_issues(
     run_id INTEGER REFERENCES runs, page INTEGER, error TEXT
 );
 CREATE INDEX IF NOT EXISTS run_scope ON runs(scope,id);
 CREATE INDEX IF NOT EXISTS jobs_stage ON jobs(stage);
-CREATE INDEX IF NOT EXISTS message_status ON messages(status,next_attempt);
+CREATE INDEX IF NOT EXISTS account_queue ON messages(account_id,status,next_attempt);
 CREATE INDEX IF NOT EXISTS items_message ON message_items(message_id);
-PRAGMA user_version=1;
-COMMIT;
+PRAGMA user_version=2;

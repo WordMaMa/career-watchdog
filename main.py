@@ -1,4 +1,4 @@
-"""Run one Career Watchdog service from a project checkout."""
+"""从项目目录启动单实例求职雷达服务。"""
 
 import argparse
 import logging
@@ -45,10 +45,17 @@ def main() -> None:
             app = create_app()
             (ROOT / "data/service.url").write_text(url, encoding="ascii")
             print(f"求职雷达  {url}", flush=True)
-            logging.getLogger("career_watchdog").info("service_start port=%s", options.port)
+            logging.getLogger("career_watchdog").info("本机服务启动，端口 %s", options.port)
             if launch:
                 threading.Timer(1, webbrowser.open, args=(url,)).start()
-            uvicorn.run(app, host=host, port=options.port, access_log=False, proxy_headers=False)
+            uvicorn.run(
+                app,
+                host=host,
+                port=options.port,
+                access_log=False,
+                proxy_headers=False,
+                log_level="warning",
+            )
     except Timeout:
         saved = ROOT / "data/service.url"
         if saved.exists():

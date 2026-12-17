@@ -1,4 +1,4 @@
-"""Create versioned selector bundles. Generated code is never imported."""
+"""生成版本化的定位规则和适配器，运行时只使用校验后的规则。"""
 
 import difflib
 import json

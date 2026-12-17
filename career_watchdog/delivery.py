@@ -1,4 +1,4 @@
-"""Message assembly and durable sending. No site access."""
+"""组装岗位通知并持久化各接收账号的投递结果。"""
 
 import json
 from datetime import UTC, datetime, timedelta
@@ -67,8 +67,9 @@ def digest(store: Store, parts: list[tuple[int, str]]) -> None:
     store.enqueue(body, parts)
 
 
-def deliver(store: Store, channel: Channel) -> None:
-    row = store.claim(channel.ready)
+def deliver(store: Store, account_id: str, channel: Channel) -> None:
+    """尝试向一个接收账号投递，失败或重试只更新本次记录。"""
+    row = store.claim(account_id, channel.ready)
     if not row:
         return
     try:
@@ -84,6 +85,8 @@ def deliver(store: Store, channel: Channel) -> None:
                 timespec="seconds"
             )
     store.write(
-        "UPDATE messages SET status=?,receipt=?,next_attempt=?,accepted=? WHERE id=?",
-        (status, receipt, due, now() if status == "accepted" else None, row["id"]),
+        """UPDATE messages SET status=CASE WHEN ? IN ('retry','blocked') AND NOT EXISTS
+        (SELECT 1 FROM wechat_accounts a WHERE a.id=messages.account_id AND a.enabled)
+        THEN 'cancelled' ELSE ? END,receipt=?,next_attempt=?,accepted=? WHERE id=?""",
+        (status, status, receipt, due, now() if status == "accepted" else None, row["id"]),
     )

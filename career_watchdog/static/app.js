@@ -50,6 +50,9 @@ const statusNames = {
   baseline: "首次清点",
   excluded: "已排除",
   queued: "已排队",
+  skipped: "未启用微信推送",
+  mixed: "各账号状态不同",
+  cancelled: "已取消",
   suppressed: "已取消",
   needs_match: "等待匹配",
   ready: "待排版",
@@ -200,7 +203,12 @@ function home() {
      "画像助手",
      state.settings.model.enabled ? state.settings.model.name : "未配置",
    ],
-   ["微信通知", state.channel.ready ? "就绪" : state.channel.stage],
+   [
+     "微信通知",
+     state.channel.enabled_count
+       ? `${state.channel.ready_count} / ${state.channel.enabled_count} 个启用账号就绪`
+       : "未启用推送",
+   ],
  ]
    .map(
      ([k, v]) =>
@@ -423,10 +431,10 @@ function settings() {
     digest_max_jobs: "每条汇总最多岗位",
     text_budget_chars: "单条消息字符预算",
   };
-  return `<div class="cols equal"><div class="stack"><section class="card stack"><h2>模型服务</h2>
+  return `<div class="cols equal"><div class="stack"><section class="card stack"><div class="spread"><h2>模型服务</h2>${button("deepseek", "填入 DeepSeek 配置", "", "link")}</div>
  ${checkbox("modelOn", "启用 OpenAI 兼容接口", m.enabled)}
  ${field("base", "服务地址", m.base_url)}${field("modelName", "模型名称", m.name, "text", "输入实际模型名称")}${field("timeout", "超时（秒）", m.timeout_seconds, "number")}
- <p>密钥仅从本地 .env 的 CAREER_WATCHDOG_API_KEY 读取。远程地址需使用 HTTPS，以下授权仅适用于远程调用。</p>
+ <p>密钥仅从本地 .env 的 CAREER_WATCHDOG_API_KEY 读取。远程地址需使用 HTTPS，切换服务前请核对密钥。测试只发送固定问候，以下用途需分别授权。</p>
  <div class="row">${[
    ["profile", "画像助手"],
    ["adapter", "来源助手"],
@@ -442,18 +450,93 @@ function settings() {
    .join(
      "",
    )}</div><div>${button("config", "保存设置", "", "primary")}</div></section></div>
- <div class="stack"><section class="card"><h2>微信通知</h2><div id="channel" class="pad">${channel()}</div></section>
+ <div class="stack"><section class="card"><div class="spread"><h2>微信 ClawBot</h2>${button("addWechat", "添加账号", "", "primary", "plus")}</div><div id="channel" class="pad">${channel()}</div></section>
  <section class="card"><div class="spread"><h2>通知记录</h2>${button("refresh", "刷新", "", "link", "sync")}</div>
- ${rows.map((m) => `<details class="pad"><summary>${dt(m.created)}　·　${status(m.status)}</summary><pre>${e(m.body || "内容已清除")}</pre>${["unknown", "review"].includes(m.status) && m.body ? button("received", "确认已收到", m.id) + button("resend", "手动重发", m.id, "danger") : ""}</details>`).join("") || empty("暂无通知", "只有新增岗位会进入通知队列。", "bell")}</section></div></div>`;
+ ${rows.map((m) => `<details class="pad"><summary>${e(m.account_label)} · ${dt(m.created)} · ${status(m.status)}</summary><pre>${e(m.body || "内容已清除")}</pre>${["unknown", "review"].includes(m.status) && m.body ? button("received", "确认已收到", m.id) + (m.enabled ? button("resend", "手动重发", m.id, "danger") : "") : ""}</details>`).join("") || empty("暂无通知", "只有新增岗位会进入通知队列。", "bell")}</section></div></div>`;
 }
 function channel() {
-  const c = state.channel;
-  return `${badge(c.ready ? "已就绪" : c.stage, c.ready ? "good" : "warn")}
- <p class="pad">仅绑定本人微信。确认接收人后，请向机器人发一条消息以建立会话。队列中的消息会在会话就绪后发送。</p>
- ${c.image ? `<img alt="绑定二维码" class="qr" src="${e(c.image)}">` : ""}
- ${c.stage.includes("验证码") ? field("code", "手机验证码") + button("code", "提交验证码") : ""}
- <div class="tools">${!c.binding ? button("bind", c.bound ? "重新绑定" : "扫码绑定", "", "primary") : ""}${c.bound && !c.confirmed ? button("confirm", "确认本人接收") : ""}${c.ready ? button("testSend", "试发给自己") : ""}</div>`;
+  const { accounts, enabled_count, ready_count } = state.channel;
+  if (!accounts.length)
+    return empty(
+      "添加微信接收岗位通知",
+      "为每个微信取个备注名，扫码绑定后可独立开启推送。",
+      "bell",
+    );
+  return `<div class="hint good">已启用 ${enabled_count} / ${accounts.length} 个账号，${ready_count} 个会话就绪。每条新通知都会发给全部启用的账号。</div>
+  ${accounts.map(accountCard).join("")}`;
 }
+
+function accountCard(account) {
+  const {
+    id,
+    label,
+    enabled,
+    binding,
+    bound,
+    confirmed,
+    ready,
+    needs_code,
+    image,
+    stage,
+    error,
+  } = account;
+  const toggle = enabled || (confirmed && !binding && !account.invalid);
+  const controls = [];
+  if (binding) {
+    controls.push(button("cancelBind", "取消绑定", id));
+  } else {
+    if (bound && !confirmed && !account.invalid)
+      controls.push(button("confirm", "确认本人接收", id, "primary"));
+    if (ready && enabled) controls.push(button("testSend", "单独试发", id));
+    controls.push(
+      button(
+        "bind",
+        bound ? "重新绑定" : "扫码绑定",
+        id,
+        bound ? "" : "primary",
+      ),
+    );
+    controls.push(button("renameWechat", "改备注", id, "link"));
+    if (!enabled)
+      controls.push(button("removeWechat", "移除", id, "plain danger"));
+  }
+  return `<section class="wechat-account">
+    <div class="spread"><h3>${e(label)}</h3>
+      <button type="button" role="switch" aria-label="${e(label)} 接收岗位推送" aria-checked="${enabled}" data-act="toggleWechat" data-id="${e(id)}" class="push-toggle" ${toggle ? "" : "disabled"}>${enabled ? "推送已开" : "推送已关"}<i></i></button>
+    </div>
+    <small>${e(stage)}</small>
+    ${error ? `<p class="danger">${e(error)}</p>` : ""}
+    ${image && !needs_code ? `<img alt="${e(label)} 的绑定二维码" class="qr" src="${e(image)}">` : ""}
+    ${needs_code ? `<div class="row block"><label>手机验证码<input id="code-${e(id)}" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="12"></label>${button("code", "提交验证码", id, "primary")}</div>` : ""}
+    <div class="tools">${controls.join("")}</div>
+  </section>`;
+}
+
+function editWechat(account) {
+  modal(
+    account ? "修改账号备注" : "添加微信 ClawBot",
+    `<div class="stack">${field("accountName", "账号备注（最多 40 字）", account?.label || "", "text", "例如：工作微信")}
+    ${account ? "" : "<p>扫码并确认本人接收后，向 ClawBot 发送一条消息建立会话。新账号默认关闭推送，请按需开启。</p>"}
+    </div><div class="footer">${button("saveWechat", account ? "保存" : "保存并扫码", account?.id || "", "primary")}</div>`,
+  );
+}
+
+async function refreshChannel(force = false) {
+  const channelNode = $("#channel");
+  if (!channelNode) return;
+  const updated = await api("wechat/accounts");
+  if (
+    !channelNode.isConnected ||
+    (!force &&
+      (document.activeElement?.id.startsWith("code-") || $("#modal").open))
+  )
+    return;
+  if (force || JSON.stringify(updated) !== JSON.stringify(state.channel)) {
+    state.channel = updated;
+    channelNode.innerHTML = channel();
+  }
+}
+
 function wizard(site) {
   modal(
     site ? "修复来源 · " + site.company : "添加招聘网站",
@@ -694,23 +777,84 @@ async function act(a, id) {
       await api("settings", "PUT", newSettings);
       break;
     }
+    case "deepseek":
+      $("#base").value = "https://api.deepseek.com";
+      $("#modelName").value = "deepseek-flash";
+      $("#modelOn").checked = true;
+      for (const k of ["profile", "adapter", "analysis"])
+        $("#allow" + k).checked = false;
+      toast("已填入 DeepSeek 配置，请选择用途后保存");
+      return;
     case "testAI":
       await post("model/test");
       toast("模型连接正常");
       return;
+    case "addWechat":
+      return editWechat();
+    case "renameWechat":
+      return editWechat(state.channel.accounts.find((x) => x.id === id));
+    case "saveWechat": {
+      const label = get("accountName");
+      if (!label || label.length > 40) throw Error("请填写 1 到 40 个字的备注");
+      if (id) {
+        await api("wechat/accounts/" + id, "PATCH", { label });
+        closeModal();
+        break;
+      }
+      const created = await post("wechat/accounts", { label });
+      closeModal();
+      try {
+        await post("wechat/accounts/" + created.id + "/bind");
+        toast("正在申请二维码");
+      } finally {
+        await refreshChannel(true);
+      }
+      return;
+    }
     case "bind":
-      await post("wechat/bind");
-      msg = "正在申请二维码";
-      break;
+      await post("wechat/accounts/" + id + "/bind");
+      toast("正在申请二维码");
+      return refreshChannel(true);
+    case "cancelBind":
+      await post("wechat/accounts/" + id + "/cancel");
+      toast("已请求取消绑定");
+      return refreshChannel(true);
     case "code":
-      await post("wechat/verify", { code: get("code") });
-      break;
+      await post("wechat/accounts/" + id + "/verify", {
+        code: get("code-" + id),
+      });
+      $("#code-" + id).value = "";
+      toast("已提交验证码");
+      return refreshChannel(true);
     case "confirm":
-      if (!confirm("确认此微信为本人，并允许向其发送待发岗位？")) return;
-      await post("wechat/confirm");
-      break;
+      if (
+        !confirm(
+          "确认当前绑定的微信为本人接收？请向 ClawBot 发一条消息并开启推送。",
+        )
+      )
+        return;
+      await post("wechat/accounts/" + id + "/confirm");
+      return refreshChannel(true);
     case "testSend":
-      msg = status((await post("notifications/test")).status);
+      toast(status((await post("wechat/accounts/" + id + "/test")).status));
+      return refreshChannel(true);
+    case "toggleWechat": {
+      const account = state.channel.accounts.find((x) => x.id === id);
+      if (
+        account.enabled &&
+        !confirm("关闭“" + account.label + "”的推送并取消其未发送的通知？")
+      )
+        return;
+      await api("wechat/accounts/" + id, "PATCH", {
+        enabled: !account.enabled,
+      });
+      msg = account.enabled ? "已关闭推送" : "已开启推送";
+      break;
+    }
+    case "removeWechat":
+      if (!confirm("移除本机保存的该账号凭证？历史投递记录将保留。")) return;
+      await api("wechat/accounts/" + id, "DELETE");
+      msg = "已移除微信账号";
       break;
     case "received":
     case "resend":
@@ -749,25 +893,13 @@ setInterval(async () => {
   if (!state || $("#modal").open || document.hidden) return;
   try {
     if (page === "settings") {
-      const updated = await api("status");
-      if (
-        $("#channel") &&
-        JSON.stringify(updated.channel) !== JSON.stringify(state.channel) &&
-        (!$("#code") || updated.channel.stage !== state.channel.stage)
-      ) {
-        $("#channel").innerHTML = channelWith(updated);
-      }
-      state.channel = updated.channel;
+      await refreshChannel();
     } else if ((page === "home" || page === "sources") && !getSearch())
       await render();
   } catch {
     toast("本机服务连接中断");
   }
 }, 5000);
-function channelWith(updated) {
-  state.channel = updated.channel;
-  return channel();
-}
 function getSearch() {
   return (
     $("#siteQ") && (document.activeElement === $("#siteQ") || get("siteQ"))

@@ -1,4 +1,4 @@
-"""Typed configuration and local paths."""
+"""管理应用配置、运行目录和日志轮转。"""
 
 import json
 import logging

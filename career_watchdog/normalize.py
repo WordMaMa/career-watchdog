@@ -1,4 +1,4 @@
-"""Convert source-specific visible facts to versioned, comparable job records."""
+"""将各来源的公开信息转换为统一的岗位记录。"""
 
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit

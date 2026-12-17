@@ -33,6 +33,9 @@ def insert(store, scope, ids, batch=None, final=True, title="工程师"):
 
 def test_silent_baseline_and_durable_dedupe(service, tmp_path):
     st = service.store
+    st.save_account("first", "模拟接收人甲", True)
+    st.save_account("second", "模拟接收人乙", True)
+    st.save_account("muted", "暂停接收", False)
     insert(st, 1, [1, 2], final=False)
     assert st.scope(1)["cursor"] == 2
     st = Store(tmp_path)
@@ -43,12 +46,16 @@ def test_silent_baseline_and_durable_dedupe(service, tmp_path):
     assert st.stats()["pending"] == 0
     insert(st, 1, list(range(1, 15)))
     service.process()
-    rows = st.read("SELECT * FROM messages")
-    assert len(rows) == 3
-    assert [r["body"].count("https://") for r in rows] == [5, 5, 1]
+    rows = st.read("SELECT * FROM messages ORDER BY id")
+    assert {row["account_id"] for row in rows} == {"first", "second"}
+    assert len({row["client_id"] for row in rows}) == 6
+    for recipient in ("first", "second"):
+        copies = [row["body"] for row in rows if row["account_id"] == recipient]
+        assert [body.count("https://") for body in copies] == [5, 5, 1]
     insert(st, 1, [4, 5, 6], title="变更标题")
     service.process()
-    assert len(st.read("SELECT * FROM message_items")) == 11
+    assert len(st.read("SELECT * FROM message_items")) == 11 * 2
+    assert len(st.jobs()) == 14
     assert st.stats()["jobs"] == 14
     assert len(st.read("SELECT * FROM job_versions")) == 17
     assert st.read("PRAGMA foreign_key_check") == []
@@ -56,6 +63,7 @@ def test_silent_baseline_and_durable_dedupe(service, tmp_path):
 
 def test_profile_snapshot_and_erasure(service):
     st = service.store
+    st.save_account("offline", "模拟接收人", True)
     insert(st, 1, [1])
     a = st.save_profile(Profile(name="广州", locations=["广州"]), None, None, True)
     batch = st.batch()
@@ -76,6 +84,7 @@ def test_profile_snapshot_and_erasure(service):
 
 def test_block_cancels_old_work_and_rebuilds_digest(service):
     st = service.store
+    st.save_account("offline", "模拟接收人", True)
     for i in (1, 2):
         insert(st, i, [1])
     batch = st.batch()
@@ -87,7 +96,7 @@ def test_block_cancels_old_work_and_rebuilds_digest(service):
     run = st.begin_run(site, batch)
     st.toggle(2, True, None)
     assert not st.enabled(site)
-    row = st.claim(True)
+    row = st.claim("offline", True)
     assert row["body"].count("https://") == 2
     assert "字节" not in row["body"]
     assert len(st.jobs()) == 3
@@ -97,11 +106,12 @@ def test_block_cancels_old_work_and_rebuilds_digest(service):
         st.page(site, run, [], 2, 2, True)
     insert(st, 2, [1, 2, 3])
     service.process()
-    assert st.claim(True) is None
+    assert st.claim("offline", True) is None
 
 
 def test_delivery_ambiguous_and_recovery(service, tmp_path):
     st = service.store
+    st.save_account("offline", "模拟接收人", True)
     insert(st, 1, [1])
     insert(st, 1, [2])
     service.process()
@@ -113,15 +123,15 @@ def test_delivery_ambiguous_and_recovery(service, tmp_path):
             raise TimeoutError
 
     ch = Channel()
-    deliver(st, ch)
+    deliver(st, "offline", ch)
     assert st.jobs()[0]["notification"] == "blocked"
     ch.ready = True
-    deliver(st, ch)
+    deliver(st, "offline", ch)
     assert st.jobs()[0]["notification"] == "unknown"
-    assert st.claim(True) is None
+    assert st.claim("offline", True) is None
     insert(st, 1, [3])
     service.process()
-    assert st.claim(True)
+    assert st.claim("offline", True)
     assert Store(tmp_path).jobs()[0]["notification"] == "unknown"
 
 
