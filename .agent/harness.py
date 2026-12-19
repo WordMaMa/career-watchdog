@@ -14,6 +14,7 @@ FORBIDDEN = re.compile(
     r"\u722c|\u6293\u53d6|\u6252\u53d6|cr[a]wl|sp[i]der|scr[a]p(?:e|ing|y)", re.I
 )
 PRIVATE = {"logs", "data", "state", ".idea", ".venv", "qr.png", "local.json", "generated"}
+DESIGN_INDEX = ".agent/designs/index.json"
 
 
 def is_local(name: str) -> bool:
@@ -94,6 +95,74 @@ def validate(name: str, text: str) -> None:
                     raise SystemExit(f"请检查模块依赖方向 {name}")
 
 
+def read_text(name: str, worktree: bool) -> str | None:
+    """读取工作区或暂存区中的文本，暂存区缺失时回退到工作区。"""
+    if not worktree:
+        result = subprocess.run(["git", "show", ":" + name], capture_output=True, check=False)
+        if result.returncode == 0:
+            return result.stdout.decode("utf-8")
+    path = Path(name)
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def front_matter(text: str) -> str:
+    """提取设计文档头部两行分隔符之间的声明区块。"""
+    lines = text.lstrip("\ufeff").splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise SystemExit("设计文档缺少头部声明")
+    try:
+        end = lines.index("---", 1)
+    except ValueError as error:
+        raise SystemExit("设计文档头部声明未闭合") from error
+    return "\n".join(lines[1:end])
+
+
+def validate_designs(index_text: str, load) -> None:
+    """校验设计风格索引的默认项、别名唯一性和文档头部字段。"""
+    try:
+        data = json.loads(index_text)
+    except json.JSONDecodeError as error:
+        raise SystemExit("设计风格索引不是合法 JSON") from error
+    designs = data.get("designs") if isinstance(data, dict) else None
+    if not isinstance(designs, dict) or not designs:
+        raise SystemExit("设计风格索引缺少风格列表")
+    if data.get("default") not in designs:
+        raise SystemExit("默认设计风格未在风格列表中声明")
+    seen: dict[str, str] = {}
+    for key, item in designs.items():
+        if not isinstance(item, dict):
+            raise SystemExit(f"设计风格条目格式错误 {key}")
+        name = item.get("name")
+        summary = item.get("summary")
+        file = item.get("file")
+        aliases = item.get("aliases")
+        if (
+            not isinstance(name, str)
+            or not name
+            or not isinstance(summary, str)
+            or not summary
+            or not isinstance(file, str)
+            or not isinstance(aliases, list)
+            or not all(isinstance(alias, str) and alias for alias in aliases)
+        ):
+            raise SystemExit(f"设计风格条目缺少字段 {key}")
+        for alias in [key.casefold(), *(alias.casefold() for alias in aliases)]:
+            if alias in seen:
+                raise SystemExit(f"设计风格别名重复 {alias}")
+            seen[alias] = key
+        path = PurePosixPath(file)
+        if path.name != "DESIGN.md" or path.parent.name != key:
+            raise SystemExit(f"设计风格路径与标识不一致 {key}")
+        text = load(file)
+        if text is None:
+            raise SystemExit(f"设计风格文件不存在 {file}")
+        fields = set(re.findall(r"^([A-Za-z][\w-]*):", front_matter(text), re.M))
+        if not {"name", "description"} <= fields:
+            raise SystemExit(f"设计文档缺少头部字段 {file}")
+        if ("license" in fields) != ("analyzedBy" in fields):
+            raise SystemExit(f"设计文档署名与许可行不完整 {file}")
+
+
 def check(worktree: bool = False) -> None:
     args = ["git", "ls-files", "-z"]
     if worktree:
@@ -111,6 +180,10 @@ def check(worktree: bool = False) -> None:
         )
         if b"\0" not in content:
             validate(name, content.decode("utf-8"))
+    index = read_text(DESIGN_INDEX, worktree)
+    if index is None:
+        raise SystemExit(f"缺少设计风格索引 {DESIGN_INDEX}")
+    validate_designs(index, lambda name: read_text(name, worktree))
 
 
 if __name__ == "__main__":
