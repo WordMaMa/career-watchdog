@@ -14,7 +14,10 @@ FORBIDDEN = re.compile(
     r"\u722c|\u6293\u53d6|\u6252\u53d6|cr[a]wl|sp[i]der|scr[a]p(?:e|ing|y)", re.I
 )
 PRIVATE = {"logs", "data", "state", ".idea", ".venv", "qr.png", "local.json", "generated"}
-DESIGN_INDEX = ".agent/designs/index.json"
+HARNESS_DIR = Path(__file__).resolve().parent
+ROOT = HARNESS_DIR.parent
+DESIGN_INDEX = (HARNESS_DIR / "designs" / "index.json").relative_to(ROOT).as_posix()
+DESIGN_PREFIX = PurePosixPath(DESIGN_INDEX).parent
 
 
 def is_local(name: str) -> bool:
@@ -151,7 +154,11 @@ def validate_designs(index_text: str, load) -> None:
                 raise SystemExit(f"设计风格别名重复 {alias}")
             seen[alias] = key
         path = PurePosixPath(file)
-        if path.name != "DESIGN.md" or path.parent.name != key:
+        if (
+            path.name != "DESIGN.md"
+            or path.parent.name != key
+            or path.parent.parent != DESIGN_PREFIX
+        ):
             raise SystemExit(f"设计风格路径与标识不一致 {key}")
         text = load(file)
         if text is None:

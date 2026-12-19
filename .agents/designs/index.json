@@ -5,37 +5,37 @@
       "name": "Apple",
       "aliases": ["苹果"],
       "summary": "摄影优先的画廊式界面，亮暗画布交替，SF Pro 标题，单一 Action Blue 交互色。",
-      "file": ".agent/designs/apple/DESIGN.md"
+      "file": ".agents/designs/apple/DESIGN.md"
     },
     "anthropic": {
       "name": "Anthropic",
       "aliases": [],
       "summary": "暖象牙纸张的编辑式研究站，粗体无衬线导语接衬线句子，燕麦色胶囊控件。",
-      "file": ".agent/designs/anthropic/DESIGN.md"
+      "file": ".agents/designs/anthropic/DESIGN.md"
     },
     "claude": {
       "name": "Claude",
       "aliases": [],
       "summary": "暖奶油画布配珊瑚色主按钮，衬线标题，深海军蓝产品面板。",
-      "file": ".agent/designs/claude/DESIGN.md"
+      "file": ".agents/designs/claude/DESIGN.md"
     },
     "linear": {
       "name": "Linear",
       "aliases": ["linear.app"],
       "summary": "近黑产品画布、浅灰文字与淡紫蓝单一强调色，技术文档质感。",
-      "file": ".agent/designs/linear/DESIGN.md"
+      "file": ".agents/designs/linear/DESIGN.md"
     },
     "deepseek": {
       "name": "DeepSeek",
       "aliases": [],
       "summary": "淡蓝天空中的玻璃输入框，细几何标题，单一钴蓝保留给提交动作。",
-      "file": ".agent/designs/deepseek/DESIGN.md"
+      "file": ".agents/designs/deepseek/DESIGN.md"
     },
     "stripe": {
       "name": "Stripe",
       "aliases": ["stripi"],
       "summary": "深海军蓝墨色、电光靛蓝主色与大气渐变网格，紧凑圆角胶囊按钮。",
-      "file": ".agent/designs/stripe/DESIGN.md"
+      "file": ".agents/designs/stripe/DESIGN.md"
     }
   }
 }

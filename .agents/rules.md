@@ -14,11 +14,11 @@
 
 1. 先确定入口、业务模块、存储和外部边界。修复问题先写能复现的用例。实现新功能时列出主流程和异常场景。
 2. `web.py` 处理 HTTP 输入和响应，`service.py` 编排任务，`storage.py` 管理数据库。宣言聚合和标准化逻辑可脱离浏览器验证。来源、微信、模型各自封装，禁止相互调用。
-3. 修改适配器时遵守 [.agent/commands/verify.md](commands/verify.md) 的样本验证流程。修改数据库结构时为原有数据提供迁移与恢复测试。
-4. 每轮改动后在项目虚拟环境执行 `python .agent/harness.py --worktree`、`python -m pre_commit run --all-files`。自动修复后再跑检查。报告验证范围和未联调的外部服务。
+3. 修改适配器时遵守 [.agents/commands/verify.md](commands/verify.md) 的样本验证流程。修改数据库结构时为原有数据提供迁移与恢复测试。
+4. 每轮改动后在项目虚拟环境执行 `python .agents/harness.py --worktree`、`python -m pre_commit run --all-files`。自动修复后再跑检查。报告验证范围和未联调的外部服务。
 
 ## 提交
 
-- 开发完成后直接提交需要入库的文件，包括代码、测试、配置和项目规则文档（`AGENTS.md`、`.agent/`），不询问确认，也不推送远程。
+- 开发完成后直接提交需要入库的文件，包括代码、测试、配置和项目规则文档（`AGENTS.md`、`.agents/`），不询问确认，也不推送远程。
 - 临时脚本、草稿、调试产物、运行数据、日志和本地参考资料（`docs/`）等文件不提交；无意纳入版本控制的文件在暂存前排除。
-- 暂存后先用 `git diff --cached --stat` 核对文件范围，再由 `.agent/harness.py` 检查暂存区中的文件路径和项目用语，确认通过后提交到当前分支。
+- 暂存后先用 `git diff --cached --stat` 核对文件范围，再由 `.agents/harness.py` 检查暂存区中的文件路径和项目用语，确认通过后提交到当前分支。

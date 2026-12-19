@@ -121,14 +121,14 @@ Linux 本机安装 Python 3.12 和 venv 后运行 `sh start.sh --no-browser`。�
 
 ## 工程检查
 
-参见 [项目规则](.agent/rules.md)、[Python 编码规范](.agent/python.md) 和 [验证流程](.agent/commands/verify.md)。Web 入口在 `career_watchdog/web.py`，任务编排在 `service.py`，数据结构在 `schema.sql`。来源、标准化、探索、投递和通道分别实现，测试不依赖本地参考材料或真实账号。
+参见 [项目规则](.agents/rules.md)、[Python 编码规范](.agents/python.md) 和 [验证流程](.agents/commands/verify.md)。Web 入口在 `career_watchdog/web.py`，任务编排在 `service.py`，数据结构在 `schema.sql`。来源、标准化、探索、投递和通道分别实现，测试不依赖本地参考材料或真实账号。
 
 使用 Python 3.12。激活虚拟环境后，执行以下命令安装依赖并检查工程。
 
 ```shell
 python -m pip install -r requirements.txt
 python -m pre_commit install
-python .agent/harness.py --worktree
+python .agents/harness.py --worktree
 python -m pytest
 python -m pre_commit run --all-files
 ```
