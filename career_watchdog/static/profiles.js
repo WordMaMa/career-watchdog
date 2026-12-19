@@ -1,4 +1,5 @@
 "use strict";
+let pushSelection = [];
 
 function profiles() {
   if (!state.profiles.length)
@@ -7,6 +8,7 @@ function profiles() {
     ${checkbox("allProfiles","全选")}
     ${button("activateSelected","批量生效","","link")}
     ${button("pauseSelected","批量停用","","link")}
+    ${button("pushSelected","推送","","link")}
   </div><section class="card flat profile-list">
     ${state.profiles.map((p,i)=>{
       const accounts=state.channel.accounts.filter(a=>p.accounts.includes(a.id));
@@ -84,16 +86,37 @@ function accountOptions(p) {
   const accounts=state.channel.accounts.map(a=>{
     const owner=state.profiles.find(x=>x.id===a.profile_id);
     const taken=owner && owner.id!==p?.id;
-    return `<label class="check"><input type="checkbox" name="recipient" value="${e(a.id)}"
+    const own=owner && owner.id===p?.id;
+    const suffix=taken ? " · "+e(owner.body.name)+" 已绑定"
+      : own ? " · 当前画像"+(a.enabled?"":"（推送已关）") : a.enabled ? "" : " · 推送已关";
+    return `<div class="recipient-row"><label class="check"><input type="checkbox" name="recipient" value="${e(a.id)}"
       ${taken?"disabled":""} ${p?.accounts.includes(a.id)?"checked":""}>
-      ${e(a.label)}${taken ? " · "+e(owner.body.name)+" 已绑定" : a.enabled ? "" : " · 推送已关"}</label>`;
+      ${e(a.label)}${suffix}</label>${own?button("unbindProfileAccount","解绑",a.id,"link"):""}</div>`;
   }).join("");
   return `<div class="recipients">${accounts}<a href="#settings">${icon("plus")} 添加微信账号</a></div>`;
 }
 function editRecipients(p) {
   editing=p;
-  modal("接收微信 · "+p.body.name,`${accountOptions(p)}
-    <div class="footer">${button("save","完成","","primary")}</div>`);
+  modal("接收微信 · "+p.body.name,`<div class="stack">
+    ${accountOptions(p)}
+    <small>勾选后点击完成可绑定；取消勾选并完成，或点击“解绑”立即解除当前绑定。</small>
+  </div><div class="footer">${button("save","完成","","primary")}</div>`);
+}
+
+function pushProfiles() {
+  const ids=[...document.querySelectorAll('[name="selectedProfile"]:checked')].map(el=>el.value);
+  if (!ids.length) throw Error("请先选择画像");
+  pushSelection=ids;
+  const names=state.profiles.filter(p=>ids.includes(p.id)).map(p=>e(p.body.name)).join("、");
+  const ranges=[["today","今天的"],["week","最近一周的"],["month","最近一个月的"],["quarter","最近3个月的"],["half_year","最近半年的"]];
+  modal("推送岗位",`<div class="stack">
+    <p>将“${names}”关联的岗位推送到各画像绑定的微信。</p>
+    <fieldset class="ranges">
+      <legend>岗位发布时间范围</legend>
+      ${ranges.map(([value,label],i)=>`<label class="check"><input type="radio" name="pushPeriod" value="${value}" ${i?"":"checked"}>${label}</label>`).join("")}
+    </fieldset>
+    <small>只推送已关联所选画像并采集到发布时间的岗位；没有发布时间的岗位不会推送。仅发送到生效画像绑定且已开启推送的微信。</small>
+  </div><div class="footer">${button("close","取消")}${button("confirmPush","推送","","primary")}</div>`);
 }
 
 function editor() {

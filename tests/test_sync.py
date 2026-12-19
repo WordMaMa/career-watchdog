@@ -101,7 +101,7 @@ def test_limit_and_union(service, monkeypatch, use_profiles, expected):
     if use_profiles:
         found = next(j for j in service.store.jobs() if j["external_id"] == "2")
         assert len(found["profiles"]) == 2
-    assert len(opened) == 2
+    assert len(opened) == 4
     assert service.store.scope(1)["limited"]
     assert not service.store.scope(1)["enabled"]
 

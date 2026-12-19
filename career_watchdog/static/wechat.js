@@ -12,13 +12,14 @@ function channel(){
         <h3>${e(label)}</h3>
         ${switchButton("toggleWechat",id,enabled,"推送",label,!ready&&!enabled)}
       </div>
-      <small>${e(stage)} · ${owner ? e(owner.body.name)+(owner.active?"":"（已停用）") : "未分配画像"}</small>
+      <small>${e(stage)} · ${owner ? "已绑定画像："+e(owner.body.name)+(owner.active?"":"（已停用）") : "未绑定画像"}</small>
       ${account.error?`<p class="danger">${e(account.error)}</p>`:""}
       <div class="row tools">
         ${binding?button("cancelBind","取消绑定",id,"link"):button("bind","重新绑定",id,"link")}
+        ${owner?button("unbindWechat","解绑画像",id,"link"):""}
         ${ready&&enabled&&owner?.active?button("testSend","试发",id,"link"):""}
         ${button("renameWechat","改备注",id,"link")}
-        ${!enabled&&!binding?button("removeWechat","移除",id,"link danger"):""}
+        ${!binding?button("removeWechat","删除",id,"link danger"):""}
       </div>
     </article>`;
   }).join("") || empty("尚未绑定微信","扫码并发送一条消息后即可接收通知。","wechat");

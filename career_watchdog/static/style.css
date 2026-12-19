@@ -71,7 +71,7 @@ a:hover { text-decoration:underline }
 .icon { width:18px; height:18px; vertical-align:middle; flex-shrink:0 }
 a .icon { width:15px; height:15px; margin:0 var(--xxs) }
 button,.btn,input,select,textarea { font:inherit; color:inherit }
-button,.btn,summary,select,input[type=checkbox] { cursor:pointer }
+button,.btn,summary,select,input[type=checkbox],input[type=radio] { cursor:pointer }
 button,.btn {
   display:inline-flex; align-items:center; justify-content:center; gap:6px;
   min-height:var(--tap); padding:var(--xs) 15px; border:1px solid transparent; background:var(--canvas-parchment);
@@ -151,13 +151,15 @@ main.wrap { padding-bottom:var(--section) }
 .company-link .icon,.job-title .icon { color:var(--ink-muted-48); height:13px; width:13px }
 /* 配置表单与对话框 */
 label { display:grid; gap:var(--xs); min-width:0; font-size:var(--caption); color:var(--ink-muted-80) }
-input:not([type=checkbox]),textarea,select {
+input:not([type=checkbox]):not([type=radio]),textarea,select {
   border:var(--line); background:var(--canvas); color:var(--ink); border-radius:var(--radius-md);
   font-size:var(--body); letter-spacing:var(--tracking); padding:9px 14px; min-width:0;
   width:100%; min-height:var(--tap);
 }
 input::placeholder,textarea::placeholder { color:var(--ink-muted-48) }
-input[type=checkbox] { width:18px; height:18px; margin:0; flex-shrink:0; accent-color:var(--primary) }
+input[type=checkbox],input[type=radio] { width:18px; height:18px; margin:0; flex-shrink:0; accent-color:var(--primary) }
+.ranges { border:0; padding:0; margin:0; min-width:0; display:grid; gap:var(--xxs) }
+.ranges legend { padding:0; margin-bottom:var(--xs); font-size:var(--caption); color:var(--ink-muted-80) }
 textarea { resize:vertical; min-height:92px }
 .check,.select-box,.push-toggle { display:inline-flex; align-items:center; min-height:var(--tap); gap:var(--xs) }
 .check,.select-box { cursor:pointer }
@@ -228,6 +230,9 @@ dialog::backdrop { background:color-mix(in srgb,var(--ink) 32%,transparent); bac
 .add-account { min-width:34px; padding:var(--xxs); background:var(--soft-blue) }
 .profile-controls .icon-button:hover { color:var(--error) }
 .recipients { margin-top:var(--xs); display:grid; gap:var(--xxs) }
+.recipient-row { display:flex; align-items:center; justify-content:space-between; gap:var(--xs); min-width:0 }
+.recipient-row .check { flex:1; min-width:0 }
+.recipient-row .link { flex-shrink:0 }
 .recipients a { display:inline-flex; align-items:center; font-size:var(--caption); min-height:var(--tap) }
 /* 来源与岗位 */
 .sources { gap:var(--md) }
@@ -239,7 +244,7 @@ dialog::backdrop { background:color-mix(in srgb,var(--ink) 32%,transparent); bac
 #siteList { gap:var(--sm) }
 .source-card { padding:0 var(--md); scroll-margin-top:calc(var(--nav-height) + var(--md)) }
 .source-head,.source-info,.source-controls,.limit,.pager label { display:flex; align-items:center }
-.source-head { justify-content:space-between; padding:var(--md) 0; gap:var(--sm) }
+.source-head { cursor:pointer; justify-content:space-between; padding:var(--md) 0; gap:var(--sm) }
 .source-info { flex:1; min-width:0; gap:var(--xs) }
 .source-info .muted { display:inline-block; max-width:100% }
 .disclosure .icon,.fold .icon { transition:transform .2s }

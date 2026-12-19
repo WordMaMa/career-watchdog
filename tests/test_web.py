@@ -52,6 +52,29 @@ def test_api_boundary_and_profile(client):
     assert client.get("/docs").status_code == 404
 
 
+def test_push_validation(client):
+    client.headers["x-career-watchdog-token"] = client.get("/api/status").json()["token"]
+    profile = client.post(
+        "/api/profiles", json={"profile": {"name": "研发", "statement": "后端"}, "activate": True}
+    ).json()
+    for body in (
+        {"ids": [profile["id"]], "period": "year"},
+        {"ids": [], "period": "today"},
+        {"ids": [profile["id"]]},
+    ):
+        assert client.post("/api/profiles/push", json=body).status_code == 422
+    assert (
+        client.post("/api/profiles/push", json={"ids": ["missing"], "period": "today"}).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/profiles/push", json={"ids": [profile["id"]], "period": "today"}
+        ).status_code
+        == 400
+    )
+
+
 def test_minimal_profile_and_binding(client):
     client.headers["x-career-watchdog-token"] = client.get("/api/status").json()["token"]
     for path in ("materials/preview", "profiles/draft", "jobs/1/preview-match"):
@@ -269,3 +292,35 @@ def test_model_keys_are_write_only(client, tmp_path):
     ).is_success
     assert client.put("/api/models", json={"models": [dict(models[0], api_key="")]}).is_success
     assert key not in config.read_text(encoding="utf8")
+
+
+def test_wechat_unbind_and_delete_bound_account(client):
+    client.headers["x-career-watchdog-token"] = client.get("/api/status").json()["token"]
+    service = client.app.state.service
+    for aid in ("first", "second"):
+        account = WeChat(service.channel.folder / f"{aid}.json", aid, True)
+        account.account = {
+            "confirmed": True,
+            "context": "test",
+            "user": aid,
+            "token": secrets.token_urlsafe(24),
+        }
+        service.channel.channels[aid] = account
+        service.store.save_account(aid, aid, True)
+    request = {
+        "profile": {"name": "研发", "statement": "后端"},
+        "activate": True,
+        "accounts": ["first", "second"],
+    }
+    ref = client.post("/api/profiles", json=request).json()
+    assert client.post("/api/wechat/accounts/first/unbind").is_success
+    accounts = {a["id"]: a for a in client.get("/api/wechat/accounts").json()["accounts"]}
+    assert accounts["first"]["profile_id"] is None
+    assert accounts["second"]["profile_id"] == ref["id"]
+    assert client.post("/api/wechat/accounts/missing/unbind").status_code == 400
+    assert client.delete("/api/wechat/accounts/second").is_success
+    accounts = {a["id"]: a for a in client.get("/api/wechat/accounts").json()["accounts"]}
+    assert list(accounts) == ["first"]
+    assert client.get("/api/status").json()["profiles"][0]["accounts"] == []
+    assert client.delete("/api/wechat/accounts/first").is_success
+    assert not client.get("/api/wechat/accounts").json()["accounts"]

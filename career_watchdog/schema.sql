@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS messages(
 );
 CREATE TABLE IF NOT EXISTS message_items(
     job_id INTEGER NOT NULL REFERENCES jobs, message_id INTEGER NOT NULL REFERENCES messages,
-    part TEXT, account_id TEXT NOT NULL, PRIMARY KEY(job_id,account_id)
+    part TEXT, account_id TEXT NOT NULL, PRIMARY KEY(message_id,job_id)
 );
 CREATE TABLE IF NOT EXISTS import_issues(
     run_id INTEGER REFERENCES runs, page INTEGER, error TEXT
@@ -90,4 +90,4 @@ CREATE TABLE IF NOT EXISTS removed_jobs(
     external_id TEXT NOT NULL, PRIMARY KEY(scope,external_id)
 );
 CREATE INDEX IF NOT EXISTS incremental_runs ON runs(scope,batch_id DESC) WHERE status='complete' AND added>0;
-PRAGMA user_version=5;
+PRAGMA user_version=6;

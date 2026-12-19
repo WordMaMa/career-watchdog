@@ -357,7 +357,7 @@ class WeChat:
                 TypeError,
                 AttributeError,
             ) as exc:
-                LOG.warning("微信会话同步失败，异常类型 %s", type(exc).__name__)
+                LOG.warning("微信会话更新失败，异常类型 %s", type(exc).__name__)
                 stop.wait(10)
 
     def send(self, body: str, client_id: str) -> tuple[str, str]:
@@ -377,8 +377,12 @@ class WeChat:
         )
         try:
             res = request(a["base"], "sendmessage", dict(msg=message, base_info=INFO), a["token"])
-            if str(res.get("ret")) == "0" and res.get("errcode") in (0, "0", None):
-                return "accepted", str(res.get("message_id") or res.get("msg_id") or "")
+            receipt = res.get("message_id") or res.get("msg_id")
+            # 微信成功响应可能仅包含消息编号，显式错误仍优先处理。
+            if res.get("errcode") in (0, "0", None) and (
+                str(res.get("ret")) == "0" or ("ret" not in res and receipt)
+            ):
+                return "accepted", str(receipt or "")
             if "-14" in (str(res.get("ret")), str(res.get("errcode"))):
                 with self.lock:
                     if not self.removed and self.account.get("token") == a["token"]:

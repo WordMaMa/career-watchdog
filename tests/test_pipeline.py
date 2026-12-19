@@ -5,6 +5,7 @@ import pytest
 
 from career_watchdog.delivery import deliver
 from career_watchdog.normalize import Listing, normalize
+from career_watchdog.notification import render
 from career_watchdog.settings import Profile
 from career_watchdog.storage import Store
 
@@ -15,7 +16,7 @@ def profile(store, name, accounts=(), active=True):
     )["id"]
 
 
-def insert(store, scope, ids, batch=None, final=True, title="工程师", links=None):
+def insert(store, scope, ids, batch=None, final=True, title="工程师", links=None, published=None):
     site = store.scope(scope)
     if not site["enabled"]:
         store.toggle(scope, None, True)
@@ -29,6 +30,7 @@ def insert(store, scope, ids, batch=None, final=True, title="工程师", links=N
             site,
             Listing(
                 title=title,
+                published_at=published,
                 location="广州",
                 requirements="SQL",
                 url=f"https://{site['host']}/jobs/{i}",
@@ -72,6 +74,7 @@ def test_silent_baseline_and_durable_dedupe(service, tmp_path):
     assert len({row["client_id"] for row in rows}) == 6
     for recipient in ("first", "second"):
         copies = [row["body"] for row in rows if row["account_id"] == recipient]
+        assert "**新增 5 个岗位**" in copies[0] and copies[0].count("\n---\n") == 4
         assert [body.count("https://") for body in copies] == [5, 5, 1]
     insert(st, 1, [4, 5, 6], title="变更标题")
     service.process()
@@ -318,6 +321,7 @@ def test_remove_scoped_jobs(service):
         st.remove_jobs(1, [2, 4])
     assert st.scope(1)["count"] == 3
     assert st.remove_jobs(1, [2, 1]) == 2
+    assert st.remove_jobs(1, [2, 1]) == 0
     assert st.stats()["jobs"] == 2
     assert st.scope(1)["count"] == 1
     row = st.claim("wx", True)
@@ -341,3 +345,62 @@ def test_upgrade_limits_once(service):
     assert not upgraded.removed(1)
     upgraded.toggle(1, None, None, 50)
     assert Store(service.root).scope(1)["job_limit"] == 50
+
+
+def test_notification_preview():
+    job = dict(
+        company="示例公司",
+        title="开发 [研发]",
+        locations=[{"raw": "深圳"}],
+        experience={"raw": ["三年以上"]},
+        responsibilities="1.开发平台。",
+        published_at="2026-02-10",
+        updated_at="2026-03-11",
+        canonical_url="https://example.org/jobs(1)?a=1&b=2",
+    )
+    preview = render({"payload": json.dumps(job)}, 400)
+    assert r"[开发 \[研发\]](https://example.org/jobs%281%29?a=1&b=2)" in preview
+    assert "**示例公司**" in preview and "2026" not in preview
+    assert "📍 深圳 · **经验** 三年以上 · 发布于02月10日\n\n> 开发平台" in preview
+    assert "JD" not in preview and "🗓" not in preview and preview.count("https://") == 1
+    job.update(published_at=None, responsibilities="开发平台" * 200)
+    plain = render({"payload": json.dumps(job)}, 200)
+    assert "📍 深圳 · **经验** 三年以上\n\n> 开发平台" in plain
+    assert "发布" not in plain and "2026-03-11" not in plain
+    assert len(plain) <= 200 and "https://example.org/jobs%281%29?a=1&b=2" in plain
+
+
+@pytest.mark.parametrize("scope", [1, 3])
+def test_republish_after_backfill(service, scope):
+    st = service.store
+    st.save_account("wx", "接收", True)
+    profile(st, "产品", ["wx"])
+    insert(st, scope, [1])
+    insert(st, scope, [1, 2], published="2026-01-01")
+    service.process()
+    assert st.scope(scope)["added"] == 1
+    previous = st.claim("wx", True)
+    assert previous
+    st.write("UPDATE messages SET status='accepted' WHERE id=?", (previous["id"],))
+    insert(st, scope, [1, 2], published=None)
+    assert all(j["payload"]["published_at"] == "2026-01-01" for j in st.jobs())
+    insert(st, scope, [1, 2], published="2026-01-02")
+    assert st.scope(scope)["added"] == 2
+    assert len(st.jobs()) == st.stats()["jobs"] == st.scope(scope)["count"] == 2
+    assert {j["external_id"] for j in st.jobs()} == {"1", "2"}
+    service.process()
+    current = st.claim("wx", True)
+    assert current and current["body"].count("发布于01月02日") == 2
+    insert(st, scope, [1, 2], published="2026-01-02")
+    service.process()
+    assert st.scope(scope)["added"] == 0 and st.claim("wx", True) is None
+    assert st.read("PRAGMA foreign_key_check") == []
+    assert len(st.read("SELECT * FROM messages WHERE status='accepted'")) == 1
+
+
+def test_byte_date_change_only_updates_metadata(service):
+    st = service.store
+    insert(st, 2, [1], published="2026-01-01")
+    insert(st, 2, [1], published="2026-01-02")
+    assert st.scope(2)["added"] == 0
+    assert st.jobs()[0]["payload"]["published_at"] == "2026-01-02"

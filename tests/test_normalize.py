@@ -1,7 +1,7 @@
 import pytest
 
 from career_watchdog.normalize import Listing, experience, normalize, salary
-from career_watchdog.sources import BUILTINS, detail_url, public_url
+from career_watchdog.sources import BUILTINS, byte_dates, detail_url, jd_update, public_url
 
 
 def test_alibaba_intermediate_detail_link():
@@ -79,3 +79,24 @@ def test_ranges_and_identifiers():
 def test_public_scope(target):
     with pytest.raises(ValueError):
         public_url(target)
+
+
+@pytest.mark.parametrize("stamp", ["更新于2026年2月3日", "更新于 2026-02-03"])
+def test_update_stamp(stamp):
+    assert jd_update(stamp + " 职位描述 推荐职位 更新于2025年1月2日") == "2026-02-03T00:00:00"
+    assert jd_update("职位描述 更新于2025年1月2日") is None
+    assert jd_update("更新于2026年2月30日") is None
+
+
+def test_byte_publish_time():
+    row = {"id": "000123", "publish_time": 1704038400000}
+    other = {"id": "123", "publish_time": 1704038400}
+    assert byte_dates({"data": {"job_post_detail": row, "recommend_job_post_List": [other]}}) == {
+        "000123": "2024-01-01T00:00:00"
+    }
+    assert byte_dates({"data": {"job_post_list": [other, {"id": "456", "publish_time": 0}]}}) == {
+        "123": "2024-01-01T00:00:00"
+    }
+    assert (
+        byte_dates({"data": {"job_post_detail": {"id": "123", "create_time": 1704038400000}}}) == {}
+    )

@@ -3,8 +3,9 @@
 import logging
 import threading
 import time
+from calendar import monthrange
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import ai
@@ -24,6 +25,32 @@ from .sources import (
 from .storage import Store, digest, new_id, now
 
 LOG = logging.getLogger(__name__)
+BEIJING = timezone(timedelta(hours=8))
+
+
+def months_back(day: date, months: int) -> date:
+    """按自然月向前回推，月末超出目标月份天数时取该月最后一天。"""
+    total = day.year * 12 + day.month - 1 - months
+    year, month = divmod(total, 12)
+    month += 1
+    return date(year, month, min(day.day, monthrange(year, month)[1]))
+
+
+def published_range(period: str, today: date) -> tuple[date, date]:
+    """把界面选项换算为北京时间的发布日期闭区间，包括首尾两天。"""
+    if period == "today":
+        start = today
+    elif period == "week":
+        start = today - timedelta(days=6)
+    elif period == "month":
+        start = months_back(today, 1)
+    elif period == "quarter":
+        start = months_back(today, 3)
+    elif period == "half_year":
+        start = months_back(today, 6)
+    else:
+        raise ValueError("请选择岗位发布时间范围")
+    return start, today
 
 
 def error_message(exc: Exception) -> str:
@@ -35,7 +62,7 @@ def error_message(exc: Exception) -> str:
 
 
 class Cancelled(Exception):
-    """用户停止同步或来源状态已变化。"""
+    """用户停止采集或来源状态已变化。"""
 
 
 class Service:
@@ -119,6 +146,12 @@ class Service:
                 break
         return result
 
+    def push(self, ids: list[str], period: str, *, today: date | None = None) -> dict:
+        """按发布时间范围向所选画像绑定的微信推送已收录岗位。"""
+        current = today or datetime.now(BEIJING).date()
+        since, until = published_range(period, current)
+        return self.store.push_jobs(ids, since, until, self.settings)
+
     def progress(self) -> dict:
         """返回轻量的在途状态，不附带个人材料或微信凭据。"""
         with self.lock:
@@ -164,7 +197,7 @@ class Service:
             }
             if scope is not None:
                 task.update(
-                    scope=scope, limit=limit, pages=0, scanned=0, collected=0, message="等待同步"
+                    scope=scope, limit=limit, pages=0, scanned=0, collected=0, message="等待采集"
                 )
                 self.checks[scope] = (threading.Event(), task)
             self.tasks[task_id] = task
@@ -191,7 +224,7 @@ class Service:
         return task_id
 
     def cancel(self, scope: int | None = None) -> int:
-        """只终止当前同步，不更改定时计划、来源验证或微信任务。"""
+        """只终止当前采集，不更改定时计划、来源验证或微信任务。"""
         stopped = 0
         with self.lock:
             for key, (event, task) in self.checks.items():
@@ -213,7 +246,7 @@ class Service:
             and (scope is None or scope == s["id"])
         ]
         if not sites:
-            raise ValueError("没有可同步的来源，请确认版本、屏蔽和暂停状态")
+            raise ValueError("没有可采集的来源，请确认版本、屏蔽和暂停状态")
         batch = self.store.batch()
         targets = self.store.targets(batch)
         if targets and not ai.candidates(self.settings.models, "discovery"):
@@ -227,7 +260,7 @@ class Service:
             try:
                 tasks.append(
                     self.submit(
-                        site["company"] + " · " + site["label"] + " · 同步",
+                        site["company"] + " · " + site["label"] + " · 采集",
                         site["site_key"],
                         check_site,
                         scope=site["id"],
@@ -296,7 +329,7 @@ class Service:
                 checkpoint()
                 self.store.page(site, run, jobs, pages, total, True, limited, links)
                 task.update(saved=True, message="岗位已保存")
-            return {"note": f"已同步 {len(jobs)} 个岗位，共读取 {pages} 页列表"}
+            return {"note": f"已采集 {len(jobs)} 个岗位，共读取 {pages} 页列表"}
         except Exception as exc:
             cancelled = isinstance(exc, Cancelled) or not alive()
             message = "本轮已终止" if cancelled else error_message(exc)
@@ -327,7 +360,7 @@ class Service:
                         if any(s["enabled"] and not s["blocked"] for s in self.store.sites()):
                             self.check()
                 except Exception as exc:
-                    LOG.warning("定时检查失败，异常类型 %s", type(exc).__name__)
+                    LOG.warning("定时采集失败，异常类型 %s", type(exc).__name__)
 
         def outgoing() -> None:
             while not self.stop.is_set():

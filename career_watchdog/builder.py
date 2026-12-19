@@ -96,7 +96,7 @@ class Builder:
                 "SELECT 1 FROM runs JOIN scopes ON scopes.id=runs.scope WHERE site_key=? AND status='running'",
                 (key,),
             ).fetchone():
-                raise ValueError("该站仍有运行中的检查")
+                raise ValueError("该站仍有运行中的采集")
             if not row["builtin"] or version != 1:
                 path = self.root / "adapters/generated" / key / f"v{version:03}" / "rules.json"
                 if (

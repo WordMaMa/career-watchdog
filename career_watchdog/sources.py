@@ -8,12 +8,13 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
-from playwright.sync_api import Page, Route, sync_playwright
+from playwright.sync_api import Error as BrowserError
+from playwright.sync_api import Page, Response, Route, sync_playwright
 from pydantic import Field, model_validator
 
 from .normalize import Listing, normalize
@@ -209,6 +210,7 @@ def browser_page(site: dict, alive: Callable[[], bool]) -> Iterator[Page]:
             context.set_default_timeout(12000)
             page = context.new_page()
             if site["site_key"] == "bytedance":
+                watch_job_dates(page)
                 page.add_locator_handler(
                     page.locator(".hire-ai-assistant-guide-cn-close"), lambda close: close.click()
                 )
@@ -276,6 +278,73 @@ def advance(page: Page, rules: Rules, signature: str) -> None:
     page.wait_for_timeout(450)
 
 
+def byte_dates(payload: dict) -> dict[str, str]:
+    """仅解析字节当前列表及主岗位的发布时间，不读取推荐列表或创建时间。"""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or payload.get("code", 0) not in (0, "0"):
+        return {}
+    rows = data.get("job_post_list")
+    result = {}
+    for row in rows if isinstance(rows, list) else [data.get("job_post_detail")]:
+        if not isinstance(row, dict):
+            continue
+        identity = str(row.get("id", ""))
+        stamp = str(row.get("publish_time", ""))
+        if not identity.isdigit() or not re.fullmatch(r"\d{10}|\d{13}", stamp):
+            continue
+        seconds = int(stamp[:10])
+        if not 946684800 <= seconds < 4102444800:
+            continue
+        result[identity] = (
+            datetime.fromtimestamp(seconds, timezone(timedelta(hours=8)))
+            .replace(tzinfo=None)
+            .isoformat()
+        )
+    return result
+
+
+def watch_job_dates(page: Page) -> None:
+    """只暂存本页自动发起的公开岗位响应，在页面加载完成后读取。"""
+    pending: list[Response] = []
+    page.job_date_responses = pending
+
+    def capture(response: Response) -> None:
+        url = urlsplit(response.url)
+        if (
+            response.ok
+            and url.hostname == "jobs.bytedance.com"
+            and re.fullmatch(r"/api/v1/(?:search/job/posts|job/posts/\d+)/?", url.path)
+        ):
+            pending.append(response)
+
+    page.on("response", capture)
+
+
+def read_job_dates(page: Page) -> dict[str, str]:
+    """单个响应缺失或解析失败不阻断岗位收录。"""
+    pending = getattr(page, "job_date_responses", [])
+    results = {}
+    responses = pending.copy()
+    pending.clear()
+    for response in responses:
+        try:
+            results.update(byte_dates(response.json()))
+        except (BrowserError, ValueError):
+            continue
+    return results
+
+
+def jd_update(text: str) -> str | None:
+    """只读取详情顶部的更新日期，避免误用正文或推荐岗位中的日期。"""
+    header = re.split(
+        r"(?:岗位|职位|工作)(?:职责|描述|要求)|相关职位|推荐职位|相关推荐|你可能有兴趣",
+        text,
+        maxsplit=1,
+    )[0]
+    match = re.search(r"更新于[\s：:]*(20\d{2}[-./年]\d{1,2}[-./月]\d{1,2})(?!\d)", header[:1500])
+    return parse_date(match[1]) if match else None
+
+
 def summaries(page: Page, rules: Rules) -> list[dict]:
     """先读取列表可见字段，不打开详情或弹窗。"""
     fields = {
@@ -306,14 +375,21 @@ def summaries(page: Page, rules: Rules) -> list[dict]:
     })""",
         {"fields": fields, "link": rules.link},
     )
+    dates = read_job_dates(page)
     for row in raw:
         for field in ("published_at", "updated_at"):
             row[field] = parse_date(row.get(field) or "")
+        if dates and linked(row):
+            try:
+                identity = rules.identity(urljoin(page.url, row["url"]))
+            except ValueError:
+                continue
+            row["published_at"] = dates.get(identity) or row["published_at"]
     return raw
 
 
 def parse_date(value: str) -> str | None:
-    """保留来源标注的日期类型，不把更新时间当成发布时间。"""
+    """校验来源日期并转换为统一格式。"""
     date = re.search(r"(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?", value)
     if date:
         try:
@@ -364,27 +440,43 @@ def records(page: Page, site: dict, rules: Rules, limit: int = 0) -> Iterator[Li
 
 
 def detail_record(page: Page, site: dict, rules: Rules, item: Listing) -> Listing:
+    key = site["site_key"]
     tab = page.context.new_page()
     try:
+        if key == "bytedance":
+            watch_job_dates(tab)
+            item.updated_at = None
+        if key in {"tencent", "alibaba"}:
+            item.published_at = None
         navigate(tab, item.url)
         public_url(tab.url, site["host"])
         if rules.identity(detail_url(tab.url, site["host"])) != rules.identity(item.url):
             raise ValueError("详情编号不一致")
+        builtin_fields = key in BUILTINS and not (rules.requirements or rules.responsibilities)
+        if builtin_fields:
+            tab.get_by_text(re.compile(r"^(岗位|职位|工作)要求[：:]?$")).first.wait_for()
         text = tab.locator("body").inner_text()
-        if not item.published_at:
+        if key in {"tencent", "alibaba"}:
+            item.published_at = jd_update(text)
+            if item.published_at:
+                item.updated_at = item.published_at
+        elif key == "bytedance":
+            item.published_at = (
+                read_job_dates(tab).get(rules.identity(item.url)) or item.published_at
+            )
+        elif not item.published_at:
             stamp = re.search(
                 r"发布(?:时间|日期|于)?[：:\s]*(20\d{2}[-./年]\d{1,2}[-./月]\d{1,2})", text[:1500]
             )
             if stamp:
                 item.published_at = parse_date(stamp[1])
-        if site["site_key"] in BUILTINS and not (rules.requirements or rules.responsibilities):
-            tab.get_by_text(re.compile(r"^(岗位|职位)要求[：:]?$")).first.wait_for()
+        if builtin_fields:
             main = re.split(r"相关职位|推荐职位|相关推荐|你可能有兴趣", text)[0]
             fields = re.split(r"(?:岗位|职位)(?:职责|描述|要求)[：:]?", main)
             if len(fields) < 3:
                 raise ValueError("详情字段待核实")
             if site["site_key"] == "alibaba":
-                match = re.search(r"(\d+)\s*年", fields[0])
+                match = re.search(r"(?<!\d)\d{1,2}\s*年", fields[0])
                 if match:
                     item.experience = match[0]
             item.responsibilities = fields[1].strip()[:6000]
@@ -409,7 +501,7 @@ def collect(
     result = []
     for item in records(page, site, rules, limit):
         identity = rules.identity(item.url)
-        if not site["baseline"] or known(identity):
+        if site["site_key"] not in BUILTINS and (not site["baseline"] or known(identity)):
             result.append(normalize(site, item, identity))
             continue
         try:

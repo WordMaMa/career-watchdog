@@ -49,7 +49,7 @@ const statusNames = {
   unknown: "结果未知",
   accepted: "已受理",
   retry: "等待重试",
-  running: "同步中",
+  running: "采集中",
   stopping: "正在终止",
   partial: "覆盖不完整",
   complete: "已完成",
@@ -126,6 +126,7 @@ $("#modal").addEventListener("cancel", (event) => {
 async function api(path, method = "GET", body) {
   const options = {
     method,
+    cache:"no-store",
     headers: { "X-Career-Watchdog-Token": state?.token || "" },
   };
   if (body !== undefined) {
@@ -138,7 +139,7 @@ async function api(path, method = "GET", body) {
     throw Error("请重新登录");
   }
   const data = await response.json().catch(() => ({ detail: "本机服务异常" }));
-  if (!response.ok) throw Error(data.detail || "操作失败");
+  if (!response.ok) throw Object.assign(Error(data.detail || "操作失败"),{status:response.status});
   return data;
 }
 const post = (path, body) => api(path, "POST", body);
@@ -147,7 +148,7 @@ function siteStatus(s) {
   if (!s.version) return badge("待验证", "warn");
   if (s.paused_reason) return badge("已暂停", "warn");
   if (state.progress[s.id]) return badge(status(state.progress[s.id].status), "good");
-  if (s.status === "partial") return badge("同步中断", "warn");
+  if (s.status === "partial") return badge("采集中断", "warn");
   if (s.status === "cancelled") return badge("已终止");
   return badge(s.enabled ? "定时开启" : "仅手动", s.enabled ? "good" : "");
 }
@@ -177,7 +178,7 @@ function home(){
     <div class="cols">
       <section class="card">
         <div class="spread"><h2>最新岗位</h2><a href="#sources">全部岗位${icon("chevron")}</a></div>
-        ${rows.length ? jobLines(rows) : empty("暂无岗位","同步招聘来源后，新岗位会出现在这里。","jobs")}
+        ${rows.length ? jobLines(rows) : empty("暂无岗位","采集招聘来源后，新岗位会出现在这里。","jobs")}
       </section>
       <section class="card">
         <div class="spread"><h2>招聘来源</h2><a href="#sources">管理${icon("chevron")}</a></div>
@@ -192,7 +193,7 @@ function home(){
 
 function settings(){
   const opts={
-    interval_minutes:"同步间隔（分钟）",
+    interval_minutes:"采集间隔（分钟）",
     site_budget_minutes:"单站预算（分钟）",
     digest_max_jobs:"每条汇总岗位数",
     text_budget_chars:"每条通知字符数",
@@ -201,7 +202,7 @@ function settings(){
     <div class="stack">
       <section class="card" id="models">${modelPanel()}</section>
       <section class="card stack">
-        <div class="spread"><h2>同步与推送</h2>${button("config","保存","","secondary")}</div>
+        <div class="spread"><h2>采集与推送</h2>${button("config","保存","","secondary")}</div>
         <div class="fields">${Object.entries(opts).map(([k,v])=>field(k,v,state.settings[k],"number")).join("")}</div>
       </section>
     </div>
@@ -243,9 +244,9 @@ async function render() {
   document.body.dataset.page=page;
   $("#nav .active")?.setAttribute("aria-current","page");
   $("#actions").innerHTML = {
-    home: state.sites.some(s => s.enabled && !s.blocked) ? `<small>下次同步 ${dt(state.next_run)}</small>` : "",
+    home: state.sites.some(s => s.enabled && !s.blocked) ? `<small>下次采集 ${dt(state.next_run)}</small>` : "",
     profiles: button("newProfile", "新建画像", "", "primary", "plus"),
-    sources: '<small id="checkSummary"></small>' + button("add", "添加来源", "", "link", "plus") + button("stop", "全部终止", "", "danger") + button("sync", "全部启动", "", "primary", "sync"),
+    sources: '<small id="checkSummary"></small>' + button("add", "添加来源", "", "link", "plus") + button("stop", "全部终止", "", "danger") + button("sync", "全部启动采集", "", "primary", "sync"),
     settings: "",
   }[page];
   $("#content").innerHTML = { home, profiles, sources, settings }[page]();
@@ -275,10 +276,21 @@ async function act(a, id) {
       toggleList(s.id,!expanded.has(s.id));
       return showSources();
     case "deleteJobs":
-      return modal("删除所选岗位？",`<p>将从${e(s.company)}移除所选的 ${selection(s.id).size} 个岗位。后续同步将跳过这些岗位。</p>
+      return modal("删除所选岗位？",`<p>将从${e(s.company)}移除所选的 ${selection(s.id).size} 个岗位。后续采集将跳过这些岗位。</p>
         <div class="footer">${button("close","取消")}${button("confirmDelete","删除",s.id,"primary")}</div>`);
     case "confirmDelete":
       return removeSelection(s.id);
+    case "pushSelected":
+      return pushProfiles();
+    case "confirmPush": {
+      const period=document.querySelector('[name="pushPeriod"]:checked')?.value;
+      if (!period) throw Error("请选择发布时间范围");
+      const result=await post("profiles/push",{ids:pushSelection,period});
+      closeModal();
+      const skipped=result.skipped?.length?`；${result.skipped.join("、")}未生效或无可用微信`:"";
+      toast(`已推送 ${result.messages} 条消息到 ${result.accounts} 个微信${skipped}`);
+      return;
+    }
     case "activateSelected":
     case "pauseSelected":
     case "activate":
@@ -305,7 +317,7 @@ async function act(a, id) {
         if ((await Promise.all(pending)).includes(false)) return;
       }
       const result = await post((a==="sync" ? "check" : "check/stop") + (id ? "?scope=" + id : ""));
-      toast(a==="sync" ? `已启动 ${result.tasks.length} 个来源` : `已请求终止 ${result.stopped} 个来源`);
+      toast(a==="sync" ? `已启动 ${result.tasks.length} 个来源的采集` : `已请求终止 ${result.stopped} 个来源的采集`);
       return refreshProgress();
     }
     case "enable":
@@ -315,7 +327,7 @@ async function act(a, id) {
         !confirm(
           s.blocked
             ? "解除后将静默重建基线，跳过期间积压。"
-            : `屏蔽 ${s.host} 的全部范围？正在执行的检查将取消，相关未发通知将移除。`,
+            : `屏蔽 ${s.host} 的全部范围？正在执行的采集将取消，相关未发通知将移除。`,
         )
       )
         return;
@@ -327,7 +339,7 @@ async function act(a, id) {
       );
       msg =
         a === "enable" && !s.enabled
-          ? "已开启定时同步。"
+          ? "已开启定时采集。"
           : "来源状态已更新";
       break;
     }
@@ -440,10 +452,29 @@ async function act(a, id) {
       msg = account.enabled ? "已关闭推送" : "已开启推送";
       break;
     }
+    case "unbindProfileAccount": {
+      if (!editing) throw Error("请重新打开接收微信设置");
+      const account = state.channel.accounts.find((x) => x.id === id);
+      if (!account || account.profile_id !== editing.id) throw Error("绑定已变化，请刷新后重试");
+      if (!confirm(`解除微信“${account.label}”与画像“${editing.body.name}”的绑定？该画像尚未发出的通知将取消。`)) return;
+      await post("wechat/accounts/" + id + "/unbind");
+      closeModal();
+      msg = "已解除微信绑定";
+      break;
+    }
+    case "unbindWechat": {
+      const account = state.channel.accounts.find((x) => x.id === id);
+      const owner = account && state.profiles.find((x) => x.id === account.profile_id);
+      if (!owner) throw Error("该微信未绑定画像，请刷新");
+      if (!confirm(`解除画像“${owner.body.name}”与微信“${account.label}”的绑定？该画像尚未发出的通知将取消。`)) return;
+      await post("wechat/accounts/" + id + "/unbind");
+      msg = "已解除画像绑定";
+      break;
+    }
     case "removeWechat":
-      if (!confirm("移除本机保存的该账号凭证？历史投递记录将保留。")) return;
+      if (!confirm("删除该微信账号？本机凭证将被移除，与画像的绑定一并解除，历史投递记录保留。")) return;
       await api("wechat/accounts/" + id, "DELETE");
-      msg = "已移除微信账号";
+      msg = "已删除微信账号";
       break;
     case "received":
     case "resend":

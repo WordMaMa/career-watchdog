@@ -6,7 +6,7 @@
 
 - 需求中明确指定风格时使用指定风格，例如“按 apple 风格改管理页”“用 linear 风格重做登录页”“参考 Claude 的设计”。名称或别名与下表匹配后，先读取对应 `DESIGN.md` 全文再动代码。
 - 需求未指定风格时使用默认风格 `apple`。
-- 一次任务中需要改换风格时，同步更新 `:root` 令牌和全部受影响组件，不要混用两套令牌。
+- 一次任务中需要改换风格时，同时更新 `:root` 令牌和全部受影响组件，不要混用两套令牌。
 - 风格选择只对当前任务生效，不修改索引；需要长期更换默认风格时修改 `.agents/designs/index.json` 的 `default` 字段。
 
 | 标识 | 别名 | 文件 | 风格要点 |
@@ -21,7 +21,7 @@
 索引的机器可读版本在 `.agents/designs/index.json`，由 `.agents/harness.py` 校验默认项、文件路径、别名唯一性和文档头部字段。新增风格时：
 
 1. 将 `DESIGN.md` 复制到 `.agents/designs/<标识>/DESIGN.md`，保留原文的 `analyzedBy` 和 `license` 署名行。
-2. 在 `index.json` 的 `designs` 中补充条目，并同步更新上表。
+2. 在 `index.json` 的 `designs` 中补充条目，并同时更新上表。
 3. 执行 `python .agents/harness.py --worktree` 与测试确认结构有效。
 
 ## 使用要求

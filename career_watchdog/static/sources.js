@@ -63,6 +63,11 @@ function showSources() {
 }
 function setupSources() {
   document.querySelectorAll("[data-limit]").forEach(bindLimit);
+  $("#siteList").onclick=ev=>{
+    const head=ev.target.closest(".source-head");
+    if(!head || ev.target.closest("button,a,input,label,details,select")) return;
+    head.querySelector(".disclosure").click();
+  };
   if(!get("profileFilter")) filters.profile="";
   $("#siteQ").oninput=()=>{filters.source=get("siteQ"); showSources();};
   for(const selector of ["#profileFilter","#includeBlocked"]) $(selector).onchange=()=>applyFilters();
@@ -95,7 +100,7 @@ function toggleList(id,open) {
 }
 function checkSummary() {
   const count=Object.keys(state.progress).length;
-  $("#checkSummary").textContent=count ? `${count} 个来源同步中` : "";
+  $("#checkSummary").textContent=count ? `${count} 个来源采集中` : "";
   $('[data-act="stop"][data-id=""]').disabled=!count;
 }
 function updateSelection(id) {
@@ -108,7 +113,7 @@ function updateSelection(id) {
     all.checked=boxes.length>0 && boxes.every(el=>el.checked);
     all.indeterminate=!all.checked && boxes.some(el=>el.checked);
   }
-  del.disabled=!selected.size;
+  del.disabled=deleting.has(id) || !selected.size;
   del.querySelector("span").textContent=selected.size ? `删除 (${selected.size})` : "批量删除";
 }
 function wireSelections(id, area) {
@@ -132,17 +137,33 @@ function wireSelections(id, area) {
   };
   updateSelection(id);
 }
+const deleting=new Set();
 async function removeSelection(id) {
   const ids=[...selection(id)];
-  if(!ids.length) return;
-  await post(`scopes/${id}/jobs/delete`,{ids});
-  selections.delete(id);
-  closeModal();
-  if(page==="sources"){
-    await loadJobs(id,true);
-    updateSelection(id);
+  if(!ids.length || deleting.has(id)) return;
+  deleting.add(id);
+  const confirm=$('[data-act="confirmDelete"]');
+  confirm.textContent="删除中…";
+  updateSelection(id);
+  let message;
+  try {
+    const result=await post(`scopes/${id}/jobs/delete`,{ids});
+    message=result.deleted ? `已删除 ${result.deleted} 个岗位` : "所选岗位已移除";
+  } catch(err) {
+    message=err.status===404 ? "删除接口未找到，请核对列表并重启服务后刷新页面" :
+      "未能确认删除结果，请核对最新列表";
+  } finally {
+    // 即使响应丢失也重新读取数据库，避免用户再次提交旧编号。
+    if(confirm.isConnected) closeModal();
+    selections.delete(id);
+    deleting.delete(id);
+    if(page==="sources" && $("#jobs-"+id)){
+      progressRequest++;
+      updateSelection(id);
+      await loadJobs(id,true);
+    }
   }
-  toast(`已删除 ${ids.length} 个岗位`);
+  toast(message);
 }
 async function loadJobs(id,reposition=false) {
   const area=$("#jobs-"+id);
@@ -173,7 +194,7 @@ async function loadJobs(id,reposition=false) {
       <button data-act="prev" data-id="${id}" ${current===1?"disabled":""} aria-label="上一页">‹</button>
       <span>${current} / ${pages}</span>
       <button data-act="next" data-id="${id}" ${current===pages?"disabled":""} aria-label="下一页">›</button>
-    </div>` : empty("暂无岗位","调整筛选条件或同步此来源。");
+    </div>` : empty("暂无岗位","调整筛选条件或采集此来源。");
     wireSelections(id,area);
     const card=$("#source-"+id);
     if(reposition && card.getBoundingClientRect().top<0) card.scrollIntoView({block:"start"});
@@ -219,7 +240,7 @@ function jobLines(list,scope=null){
     const city=job.locations.map(x=>x.raw).join(" / ") || "城市未注明";
     const experience=job.experience?.raw?.join(" / ") || "经验未注明";
     const date=job.published_at ? job.published_at.slice(0,10)+" 发布"
-      : job.updated_at ? job.updated_at.slice(0,10)+" 更新" : "发布时间未注明";
+      : job.site_key==="bytedance" ? "" : job.updated_at ? job.updated_at.slice(0,10)+" 更新" : "发布时间未注明";
     const tags=profiles.slice(0,3).map(p=>
       `<span title="${e(p.name)}" style="--tone:${p.relevance}%">${e(p.name)}</span>`).join("");
     return `<article class="job-item">${scope?`<label class="select-box"><input type="checkbox" aria-label="选择${e(job.title)}" value="${id}" data-job ${selection(scope).has(id)?"checked":""}></label>`:""}
@@ -238,17 +259,17 @@ function jobLines(list,scope=null){
   }).join("");
 }
 function syncTime(value) {
-  if (!value) return "尚未同步";
+  if (!value) return "尚未采集";
   const date = new Date(value);
   const minutes = Math.max(0, Math.floor((Date.now()-date.getTime())/60000));
   const ago = minutes < 1 ? "刚刚" : minutes < 60 ? minutes+" 分钟前" :
     minutes < 1440 ? Math.floor(minutes/60)+" 小时前" : Math.floor(minutes/1440)+" 天前";
-  return `<time datetime="${e(value)}" title="${e(date.toLocaleString("zh-CN",{hour12:false}))}">${minutes<1 ? "刚刚同步" : "同步于 "+ago}</time>`;
+  return `<time datetime="${e(value)}" title="${e(date.toLocaleString("zh-CN",{hour12:false}))}">${minutes<1 ? "刚刚采集" : "采集于 "+ago}</time>`;
 }
 function progressPanel(s) {
   const t = state.progress[s.id];
   if (t) return `<small>${e(t.message)} · ${t.pages} 页 · ${t.collected} / ${t.selected || t.limit} 岗</small>
-    <progress aria-label="同步进度" ${t.selected ? `value="${t.collected}"` : ""} max="${t.selected || t.limit}"></progress>`;
+    <progress aria-label="采集进度" ${t.selected ? `value="${t.collected}"` : ""} max="${t.selected || t.limit}"></progress>`;
   if (s.blocked || !s.version) return siteStatus(s);
   if (s.paused_reason || s.error) return `<small>${e(s.paused_reason || s.error)}</small>`;
   return `<small>${syncTime(s.last_full)}</small>`;
@@ -256,7 +277,7 @@ function progressPanel(s) {
 function syncControl(s) {
   const t = state.progress[s.id];
   if (t) return `<button class="danger" data-act="stop" data-id="${s.id}" ${t.status==="stopping" || t.saved ? "disabled" : ""}>${t.status==="stopping" ? "终止中" : "终止"}</button>`;
-  return !s.blocked && s.version && !s.paused_reason ? button("sync", "同步", s.id, "primary", "sync") : "";
+  return !s.blocked && s.version && !s.paused_reason ? button("sync", "采集", s.id, "primary", "sync") : "";
 }
 const limitWrites = new Map();
 function bindLimit(input) {

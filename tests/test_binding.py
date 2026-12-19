@@ -6,7 +6,7 @@ import pytest
 
 from career_watchdog import channel
 from career_watchdog.accounts import Accounts
-from career_watchdog.settings import save_json
+from career_watchdog.settings import Profile, save_json
 
 
 @pytest.mark.parametrize(
@@ -100,3 +100,126 @@ def test_failed_rebind_preserves_session(service):
         manager.bind("original")
     assert flow.ready and flow.enabled and flow.account == saved
     assert path.read_bytes() == unchanged
+
+
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ({"message_id": "demo"}, "accepted"),
+        ({"message_id": "demo", "ret": 1}, "unknown"),
+        ({"message_id": "demo", "errcode": 1}, "unknown"),
+        ({}, "unknown"),
+    ],
+)
+def test_message_receipt(tmp_path, monkeypatch, response, expected):
+    account = channel.WeChat(tmp_path / "demo.json", "测试", True)
+    account.account = dict(
+        user="test",
+        token=secrets.token_urlsafe(24),
+        confirmed=True,
+        context="test",
+        base=channel.WECHAT,
+    )
+    monkeypatch.setattr(channel, "request", lambda *args: response)
+    assert account.send("**岗位预览**", "demo")[0] == expected
+
+
+def pending_message(store, profile_id, account_id):
+    store.write(
+        """INSERT INTO messages(account_id,profile_id,client_id,body,status,created)
+        VALUES(?,?,?,?, 'pending', '2026-01-01T00:00:00+00:00')""",
+        (account_id, profile_id, secrets.token_hex(8), "内容"),
+    )
+
+
+def valid_credentials():
+    return dict(
+        token=secrets.token_urlsafe(24),
+        user="one",
+        base=channel.WECHAT,
+        confirmed=True,
+        context="test",
+    )
+
+
+def test_unbind_account_from_wechat_side(service):
+    store = service.store
+    store.save_account("wx", "接收账号", True)
+    saved = store.save_profile(
+        Profile(name="后端", statement="Python 后端"), None, None, True, ["wx"]
+    )
+    pending_message(store, saved["id"], "wx")
+    store.unbind_account("wx")
+    assert store.accounts()[0]["profile_id"] is None
+    assert store.profiles()[0]["accounts"] == []
+    assert store.read("SELECT status,body FROM messages")[0] == {
+        "status": "cancelled",
+        "body": "",
+    }
+    store.unbind_account("wx")
+    with pytest.raises(ValueError, match="微信账号不存在"):
+        store.unbind_account("missing")
+    profile = store.profiles()[0]
+    store.save_profile(
+        Profile(name="后端", statement="Python 后端"),
+        saved["id"],
+        profile["version"],
+        True,
+        ["wx"],
+    )
+    assert store.accounts()[0]["profile_id"] == saved["id"]
+
+
+def test_delete_bound_enabled_account(service):
+    folder = service.channel.folder / "accounts"
+    store = service.store
+    store.save_account("wx", "接收账号", True)
+    saved = store.save_profile(
+        Profile(name="后端", statement="Python 后端"), None, None, True, ["wx"]
+    )
+    path = folder / "wx.json"
+    save_json(path, valid_credentials())
+    manager = Accounts(service.root, store, service.stop)
+    channel = manager.get("wx")
+    assert channel.ready and channel.enabled
+    pending_message(store, saved["id"], "wx")
+    manager.remove("wx")
+    assert "wx" not in manager.channels and not path.exists()
+    assert not store.accounts()
+    assert store.profiles()[0]["accounts"] == []
+    assert store.read("SELECT status,body FROM messages")[0] == {
+        "status": "cancelled",
+        "body": "",
+    }
+    assert channel.removed and not channel.enabled
+
+
+def test_delete_account_rejects_active_binding(service):
+    store = service.store
+    store.save_account("wx", "接收账号", True)
+    path = service.channel.folder / "accounts" / "wx.json"
+    save_json(path, valid_credentials())
+    manager = Accounts(service.root, store, service.stop)
+    manager.rebind("wx")
+    with pytest.raises(ValueError, match="结束绑定"):
+        manager.remove("wx")
+    assert store.accounts() and path.exists()
+
+
+def test_delete_account_rejects_sending_message(service):
+    store = service.store
+    store.save_account("wx", "接收账号", True)
+    saved = store.save_profile(
+        Profile(name="后端", statement="Python 后端"), None, None, True, ["wx"]
+    )
+    path = service.channel.folder / "accounts" / "wx.json"
+    save_json(path, valid_credentials())
+    manager = Accounts(service.root, store, service.stop)
+    pending_message(store, saved["id"], "wx")
+    store.write("UPDATE messages SET status='sending'")
+    with pytest.raises(ValueError, match="正在发送"):
+        manager.remove("wx")
+    assert "wx" in manager.channels
+    assert store.accounts()[0]["id"] == "wx"
+    assert path.exists()
+    assert store.read("SELECT status FROM messages")[0]["status"] == "sending"

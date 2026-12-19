@@ -109,14 +109,15 @@ class Accounts:
                 channel.label, channel.enabled = label, enabled
 
     def remove(self, account_id: str) -> None:
-        """删除本地凭证并停止此账号的后台工作。"""
+        """删除本地凭证并停止后台工作，已绑定画像或开启推送的账号也可删除。"""
         with self.lock:
             channel = self.get(account_id)
+            if channel.binding or account_id in self.pending:
+                raise ValueError("请先结束绑定再删除该微信")
             with channel.lock:
-                if channel.binding or channel.enabled:
-                    raise ValueError("请先结束绑定并关闭此账号的推送")
                 self.store.remove_account(account_id)
                 channel.file.unlink(missing_ok=True)
+                channel.enabled = False
                 channel.removed = True
                 channel.account = {}
                 del self.channels[account_id]

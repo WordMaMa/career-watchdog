@@ -6,10 +6,11 @@ import sqlite3
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
-from .settings import Profile
+from .notification import batch_parts, digest_message
+from .settings import Profile, Settings
 
 SCHEMA = Path(__file__).with_name("schema.sql")
 
@@ -50,7 +51,7 @@ class Store:
     def _initialize(self, db: sqlite3.Connection) -> None:
         """升级前保留本机快照，旧画像只迁移名称，不将原内容发送给模型。"""
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 5:
+        if version > 6:
             raise ValueError("数据库版本较新，请升级应用")
         schema = SCHEMA.read_text(encoding="utf8")
         if 0 < version < 5:
@@ -77,6 +78,19 @@ class Store:
                 ALTER TABLE runs ADD COLUMN collected INTEGER DEFAULT 0;
                 ALTER TABLE runs ADD COLUMN limited INTEGER DEFAULT 0;
                 ALTER TABLE runs ADD COLUMN manual INTEGER DEFAULT 0;"""
+        if version in (2, 3, 4, 5) and self._legacy_message_items(db):
+            # 手动推送允许同一岗位再次发送给同一微信，放开按岗位和账号唯一的旧主键。
+            before += """
+                DROP VIEW IF EXISTS eligible_messages;
+                CREATE TABLE message_items_next(
+                    job_id INTEGER NOT NULL REFERENCES jobs,
+                    message_id INTEGER NOT NULL REFERENCES messages,
+                    part TEXT, account_id TEXT NOT NULL, PRIMARY KEY(message_id,job_id)
+                );
+                INSERT INTO message_items_next
+                    SELECT job_id,message_id,part,account_id FROM message_items;
+                DROP TABLE message_items;
+                ALTER TABLE message_items_next RENAME TO message_items;"""
         if 0 < version < 4:
             if version >= 2:
                 before += "ALTER TABLE wechat_accounts ADD COLUMN profile_id TEXT REFERENCES profiles ON DELETE SET NULL;"
@@ -103,7 +117,7 @@ class Store:
                 AND version=(SELECT max(version) FROM profile_versions WHERE id=p.id AND state!='erased');
                 DROP TABLE profile_versions;"""
         if not 0 < version < 4:
-            db.executescript("BEGIN IMMEDIATE;\n" + schema + "COMMIT;")
+            db.executescript("BEGIN IMMEDIATE;\n" + before + schema + "COMMIT;")
             return
         # 重建批次表时延迟外键检查，升级中断或外键异常时整笔回滚。
         db.execute("PRAGMA foreign_keys=OFF")
@@ -115,6 +129,16 @@ class Store:
         finally:
             db.rollback()
             db.execute("PRAGMA foreign_keys=ON")
+
+    @staticmethod
+    def _legacy_message_items(db: sqlite3.Connection) -> bool:
+        """判断消息岗位表是否仍使用按岗位和账号唯一的旧主键。"""
+        keys = sorted(
+            (row["pk"], row["name"])
+            for row in db.execute("PRAGMA table_info(message_items)")
+            if row["pk"]
+        )
+        return [name for _, name in keys] == ["job_id", "account_id"]
 
     @contextmanager
     def open(self, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -243,7 +267,7 @@ class Store:
                     (mid,),
                 ).fetchall()
                 if rest:
-                    body = f"【新增 {len(rest)} 岗】\n\n" + "\n\n".join(r[1] for r in rest)
+                    body = digest_message([r[1] for r in rest])
                     new = db.execute(
                         """INSERT INTO messages(client_id,body,status,created,account_id,profile_id)
                         VALUES(?,?,'pending',?,?,?)""",
@@ -256,7 +280,7 @@ class Store:
         db.execute("UPDATE jobs SET stage='suppressed' WHERE id IN (SELECT id FROM affected)")
 
     def removed(self, scope: int) -> set[str]:
-        """下轮同步不重复导入用户已移除的岗位。"""
+        """下轮采集不重复导入用户已移除的岗位。"""
         return {
             r["external_id"]
             for r in self.read("SELECT external_id FROM removed_jobs WHERE scope=?", (scope,))
@@ -273,6 +297,15 @@ class Store:
                 WHERE x.scope=? AND x.missed<2 AND j.id IN (SELECT value FROM json_each(?))""",
                 (scope, dump(list(selected))),
             ).fetchall()
+            # 重试只忽略本来源已删除的编号，其他来源的编号仍整批拒绝。
+            if len(rows) != len(selected):
+                removed = db.execute(
+                    """SELECT j.id FROM jobs j JOIN scopes c ON c.site_key=j.site_key
+                    JOIN removed_jobs d ON d.scope=c.id AND d.external_id=j.external_id
+                    WHERE c.id=? AND j.id IN (SELECT value FROM json_each(?))""",
+                    (scope, dump(list(selected))),
+                )
+                selected.difference_update(row[0] for row in removed)
             if len(rows) != len(selected):
                 raise ValueError("部分岗位已变更或不属于该来源，请刷新重试")
             db.executemany(
@@ -379,6 +412,81 @@ class Store:
                 if not active:
                     self._stop_pending(db, pid)
 
+    def push_jobs(self, ids: list[str], since: date, until: date, settings: Settings) -> dict:
+        """按发布日期闭区间向所选画像绑定的微信推送现有岗位，跳过缺少发布时间的岗位。
+
+        只考虑未屏蔽来源中与画像关联、未被删除、替换或取消的岗位。
+        仅向生效画像绑定且已开启推送的微信入队消息；重复调用会再次入队。
+        """
+        selected = list(dict.fromkeys(ids))
+        if not selected:
+            raise ValueError("请选择画像")
+        with self.open(True) as db:
+            profiles = db.execute(
+                "SELECT id,name FROM profiles WHERE id IN (SELECT value FROM json_each(?))",
+                (dump(selected),),
+            ).fetchall()
+            names = {row["id"]: row["name"] for row in profiles}
+            if len(names) != len(selected):
+                raise ValueError("画像不存在或已删除，请刷新")
+            recipients = db.execute(
+                """SELECT a.id AS account_id,p.id AS profile_id FROM profiles p
+                JOIN wechat_accounts a ON a.profile_id=p.id AND a.enabled
+                WHERE p.active AND p.id IN (SELECT value FROM json_each(?))
+                ORDER BY p.rowid,a.rowid""",
+                (dump(selected),),
+            ).fetchall()
+            if not recipients:
+                raise ValueError("所选画像没有可推送的微信，请确认画像已生效且微信已开启推送")
+            served = {row["profile_id"] for row in recipients}
+            skipped = [names[pid] for pid in selected if pid not in served]
+            stamp = now()
+            jobs = messages = 0
+            accounts = 0
+            for recipient in recipients:
+                rows = db.execute(
+                    """SELECT j.id,v.payload FROM jobs j
+                    JOIN job_versions v ON j.id=v.job_id AND v.revision=j.revision
+                    JOIN sites s ON s.site_key=j.site_key
+                    JOIN job_profiles x ON x.job_id=j.id AND x.profile_id=?
+                    WHERE NOT s.blocked AND j.stage NOT IN ('deleted','superseded','suppressed')
+                    AND substr(COALESCE(json_extract(v.payload,'$.published_at'),''),1,10)
+                        GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                    AND substr(json_extract(v.payload,'$.published_at'),1,10) BETWEEN ? AND ?
+                    ORDER BY substr(json_extract(v.payload,'$.published_at'),1,10) DESC,j.id DESC""",
+                    (recipient["profile_id"], since.isoformat(), until.isoformat()),
+                ).fetchall()
+                pushed = 0
+                for parts in batch_parts(
+                    (dict(row) for row in rows),
+                    settings.text_budget_chars,
+                    settings.digest_max_jobs,
+                    manual=True,
+                ):
+                    body = digest_message([text for _, text in parts], manual=True)
+                    mid = db.execute(
+                        """INSERT INTO messages(client_id,body,status,created,account_id,profile_id)
+                        VALUES(?,?,'pending',?,?,?)""",
+                        (
+                            new_id(),
+                            body,
+                            stamp,
+                            recipient["account_id"],
+                            recipient["profile_id"],
+                        ),
+                    ).lastrowid
+                    db.executemany(
+                        "INSERT INTO message_items(job_id,message_id,part,account_id) VALUES(?,?,?,?)",
+                        [(jid, mid, part, recipient["account_id"]) for jid, part in parts],
+                    )
+                    messages += 1
+                    pushed += len(parts)
+                jobs += pushed
+                accounts += int(pushed > 0)
+            if not jobs:
+                raise ValueError("所选时间范围内没有已采集发布时间的关联岗位")
+        return {"jobs": jobs, "messages": messages, "accounts": accounts, "skipped": skipped}
+
     def erase(self, pid: str) -> None:
         """解除绑定并清理该画像的岗位关联，其他画像不受影响。"""
         with self.open(True) as db:
@@ -407,7 +515,7 @@ class Store:
         return {row["id"]: row["statement"] for row in rows}
 
     def begin_run(self, site: dict, batch: int, manual: bool = False) -> int:
-        """登记来源同步，记录本次是否由用户手动发起。"""
+        """登记来源采集，记录本次是否由用户手动发起。"""
         with self.open(True) as db:
             return db.execute(
                 """INSERT INTO runs(batch_id,scope,version,epoch,started,status,manual)
@@ -435,7 +543,7 @@ class Store:
                   AND (enabled OR (r.manual AND paused_reason IS NULL)) AND r.collected+?<=?)""",
                 (site["id"], site["epoch"], run, len(jobs), site["job_limit"]),
             ).fetchone():
-                raise ValueError("检查已取消")
+                raise ValueError("采集已取消")
             valid = {
                 row[0]
                 for row in db.execute(
@@ -453,6 +561,7 @@ class Store:
             }
             jobs = [j for j in jobs if j["external_id"] not in removed]
             added = 0
+            replaced = []
             for job in jobs:
                 key = (site["site_key"], job["external_id"])
                 old = db.execute(
@@ -460,6 +569,25 @@ class Store:
                     ON j.id=v.job_id AND j.revision=v.revision WHERE j.site_key=? AND j.external_id=?""",
                     key,
                 ).fetchone()
+                previous = json.loads(old["payload"] or "{}") if old else {}
+                if previous and site["site_key"] in {"tencent", "alibaba", "bytedance"}:
+                    prior_date = previous.get("published_at")
+                    current_date = job.get("published_at")
+                    if prior_date and not current_date:
+                        job = {**job, "published_at": prior_date}
+                    elif (
+                        site["site_key"] in {"tencent", "alibaba"}
+                        and prior_date
+                        and current_date
+                        and prior_date[:10] != current_date[:10]
+                    ):
+                        # 历史记录保留原始快照和回执，释放官网编号给本次发布，避免旧投递去重拦截。
+                        replaced.append(old["id"])
+                        db.execute(
+                            "UPDATE jobs SET external_id=external_id || '@' || id WHERE id=?",
+                            (old["id"],),
+                        )
+                        old = None
                 if old:
                     jid = old["id"]
                     db.execute("UPDATE jobs SET last_seen=? WHERE id=?", (stamp, jid))
@@ -468,7 +596,6 @@ class Store:
                             "UPDATE jobs SET stage='baseline',first_seen=?,first_run=? WHERE id=?",
                             (stamp, run, jid),
                         )
-                    previous = json.loads(old["payload"] or "{}")
                     if (
                         previous.get("detail_state") == "complete"
                         and job["detail_state"] != "complete"
@@ -508,6 +635,13 @@ class Store:
                 db.execute(
                     "INSERT OR REPLACE INTO sightings VALUES(?,?,?,0)",
                     (site["id"], jid, site["cycle"]),
+                )
+            if replaced:
+                self._cancel(db, replaced)
+                db.execute("DELETE FROM sightings WHERE job_id IN (SELECT id FROM affected)")
+                db.execute("DELETE FROM job_profiles WHERE job_id IN (SELECT id FROM affected)")
+                db.execute(
+                    "UPDATE jobs SET stage='superseded' WHERE id IN (SELECT id FROM affected)"
                 )
             if associations is not None:
                 # 已确认编号的旧岗位即使本次无关，也需清除过期关联，保留原岗位记录。
@@ -614,7 +748,7 @@ class Store:
                    ON x.profile_id=p.id WHERE x.job_id=j.id ORDER BY x.relevance DESC,p.rowid)) AS profiles
             FROM jobs j JOIN sites s USING(site_key)
             JOIN job_versions v ON j.id=v.job_id AND v.revision=j.revision
-            WHERE (:blocked OR NOT s.blocked) AND (:key='' OR s.site_key=:key)
+            WHERE j.stage!='superseded' AND (:blocked OR NOT s.blocked) AND (:key='' OR s.site_key=:key)
             AND (:jid=0 OR j.id=:jid)
             AND (:scope=0 OR EXISTS(SELECT 1 FROM sightings WHERE scope=:scope AND job_id=j.id AND missed<2))
             AND (:pid='' OR EXISTS(SELECT 1 FROM job_profiles WHERE profile_id=:pid AND job_id=j.id))
@@ -687,13 +821,25 @@ class Store:
                     (account_id,),
                 )
 
+    def unbind_account(self, account_id: str) -> None:
+        """解除微信账号与画像的绑定，并取消该画像尚未发出的通知。"""
+        with self.open(True) as db:
+            row = db.execute(
+                "SELECT profile_id FROM wechat_accounts WHERE id=?", (account_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("微信账号不存在，请刷新")
+            if row["profile_id"] is not None:
+                self._stop_pending(db, row["profile_id"], account_id)
+                db.execute("UPDATE wechat_accounts SET profile_id=NULL WHERE id=?", (account_id,))
+
     def remove_account(self, account_id: str) -> None:
-        """移除账号时仅取消该账号尚未发出的通知。"""
+        """删除账号并取消尚未发出的通知，已绑定画像的关系随账号一并移除。"""
         with self.open(True) as db:
             if db.execute(
                 "SELECT 1 FROM messages WHERE account_id=? AND status='sending'", (account_id,)
             ).fetchone():
-                raise ValueError("该账号正在发送通知，请稍后再移除")
+                raise ValueError("该账号正在发送通知，请稍后再删除")
             db.execute(
                 """UPDATE messages SET status='cancelled',body='' WHERE account_id=?
                 AND status IN ('pending','blocked','retry')""",
@@ -721,7 +867,7 @@ class Store:
                 for aid, pid in recipients:
                     for_account.setdefault((aid, pid), []).append((jid, part))
             for (aid, pid), items in for_account.items():
-                body = f"【新增 {len(items)} 岗】\n\n" + "\n\n".join(text for _, text in items)
+                body = digest_message([text for _, text in items])
                 mid = db.execute(
                     """INSERT INTO messages(client_id,body,status,created,account_id,profile_id)
                     VALUES(?,?,'pending',?,?,?)""",
@@ -760,7 +906,7 @@ class Store:
 
     def stats(self) -> dict:
         """仅统计可见范围及当前仍可处理的通知。"""
-        return self.read("""SELECT (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked AND stage!='deleted') AS jobs,
-         (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked AND stage!='deleted' AND stage!='baseline' AND datetime(first_seen)>=datetime('now','-24 hours')) AS recent,
+        return self.read("""SELECT (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked AND stage NOT IN ('deleted','superseded')) AS jobs,
+         (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked AND stage NOT IN ('deleted','superseded') AND stage!='baseline' AND datetime(first_seen)>=datetime('now','-24 hours')) AS recent,
          (SELECT count(*) FROM messages m JOIN eligible_messages e ON e.id=m.id
           WHERE m.status NOT IN ('cancelled','accepted')) AS pending""")[0]

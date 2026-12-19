@@ -15,6 +15,7 @@ from pydantic import Field, ValidationError
 
 from . import ai
 from .auth import COOKIE, LIFETIME, Auth, Credentials
+from .notification import digest_message, render
 from .service import Service, error_message
 from .settings import ROOT, Input, ModelList, Profile, Settings
 from .sources import Rules
@@ -34,6 +35,11 @@ class EditProfile(Input):
     profile: Profile
     activate: bool = Field(default=False, strict=True)
     accounts: list[str] | None = None
+
+
+class PushProfiles(Input):
+    ids: list[str] = Field(min_length=1)
+    period: Literal["today", "week", "month", "quarter", "half_year"]
 
 
 class RemoveJobs(Input):
@@ -215,6 +221,10 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
         store.activate(ref.ids, ref.active)
         return {"ok": True}
 
+    @app.post("/api/profiles/push")
+    def push(data: PushProfiles) -> dict:
+        return service.push(data.ids, data.period)
+
     @app.delete("/api/profiles/{pid}")
     def erase(pid: str):
         store.erase(pid)
@@ -369,6 +379,11 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
         service.channel.remove(account_id)
         return {"ok": True}
 
+    @app.post("/api/wechat/accounts/{account_id}/unbind")
+    def unbind_account(account_id: str) -> dict:
+        store.unbind_account(account_id)
+        return {"ok": True}
+
     def start_binding(account_id: str) -> dict:
         return {
             "id": account_id,
@@ -407,7 +422,21 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
             raise ValueError("请先将账号绑定至生效画像")
         if not channel.enabled or not channel.ready:
             raise ValueError("请先确认接收人、建立会话并开启推送")
-        state, _ = channel.send("求职雷达 · 这是一条本人主动触发的测试通知。", new_id())
+        samples = store.read(
+            """SELECT v.payload FROM jobs j JOIN job_versions v
+            ON j.id=v.job_id AND j.revision=v.revision JOIN sites s USING(site_key)
+            JOIN job_profiles x ON x.job_id=j.id JOIN wechat_accounts a ON a.profile_id=x.profile_id
+            WHERE a.id=? AND NOT s.blocked AND EXISTS(
+                SELECT 1 FROM sightings WHERE job_id=j.id AND missed<2)
+            ORDER BY j.first_seen DESC, j.id DESC LIMIT 1""",
+            (account_id,),
+        )
+        body = "求职雷达 · 这是一条本人主动触发的测试通知。"
+        if samples:
+            body = digest_message(
+                [render(samples[0], service.settings.text_budget_chars - 32)], preview=True
+            )
+        state, _ = channel.send(body, new_id())
         return {"status": state}
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")

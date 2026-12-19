@@ -189,11 +189,11 @@ def select_jobs(
                 advance(page, rules, signature)
                 number += 1
             if page_info(page, site, rules)[0] != signatures[number - 1]:
-                raise ValueError("列表已变化，请重新同步")
+                raise ValueError("列表已变化，请重新采集")
             current = summaries(page, rules)
             checked_page = number
         if c.index >= len(current) or current[c.index]["title"] != c.row["title"]:
-            raise ValueError("岗位顺序已变化，请重新同步")
+            raise ValueError("岗位顺序已变化，请重新采集")
         resolved[c.page, c.index] = listing(page, site, rules, c.index, c.row)
         progress(message=f"正在确认岗位链接 {len(resolved)} / {len(popups)}")
 
@@ -206,7 +206,12 @@ def select_jobs(
         if identity in jobs:
             raise ValueError("岗位编号重复，请核对来源规则")
         unavailable = False
-        if not known(identity):
+        # 腾讯、阿里同编号可能重新发布；字节列表缺少日期时从详情补全。
+        if (
+            site["site_key"] in {"tencent", "alibaba"}
+            or (site["site_key"] == "bytedance" and not item.published_at)
+            or not known(identity)
+        ):
             try:
                 detail_record(page, site, rules, item)
             except Restricted:
