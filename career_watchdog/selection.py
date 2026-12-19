@@ -98,6 +98,7 @@ def select_jobs(
     progress: Callable[..., None],
     known: Callable[[str], bool],
     linked_titles: set[str],
+    removed: set[str],
 ) -> tuple[list[dict], int, int | None, bool, dict[str, dict[str, int]]]:
     """逐页读取模型选择，达到来源上限或探索窗口时停止。"""
     limit = site["job_limit"]
@@ -147,6 +148,14 @@ def select_jobs(
                 continue
             if linked(row):
                 row = dict(row, url=urljoin(page.url, row["url"]))
+                if removed and rules.identity(row["url"]) in removed:
+                    continue
+            elif removed and site["site_key"] in {"tencent", "alibaba"}:
+                checkpoint()
+                item = listing(page, site, rules, index, row)
+                if rules.identity(item.url) in removed:
+                    continue
+                row = dict(row, url=item.url)
             candidates.append(Candidate(number, index, row, links.get(index, {})))
         progress(selected=min(len(candidates), limit))
         if not more or not follow or len(candidates) >= limit or scanned >= window:

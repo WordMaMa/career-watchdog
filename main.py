@@ -8,7 +8,7 @@ import threading
 import webbrowser
 
 import uvicorn
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 from filelock import FileLock, Timeout
 
 from career_watchdog.settings import ROOT, setup_logs
@@ -16,7 +16,16 @@ from career_watchdog.web import create_app
 
 
 def main() -> None:
-    load_dotenv(ROOT / ".env", interpolate=False)
+    runtime = dotenv_values(ROOT / ".env", interpolate=False)
+    for key in (
+        "CAREER_WATCHDOG_PORT",
+        "CAREER_WATCHDOG_OPEN_BROWSER",
+        "CAREER_WATCHDOG_PUBLIC_HOST",
+        "CAREER_WATCHDOG_BROWSER",
+        "CAREER_WATCHDOG_CONTAINER",
+    ):
+        if runtime.get(key):
+            os.environ.setdefault(key, runtime[key])
     parser = argparse.ArgumentParser(description="Career Watchdog")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--port", type=int, default=int(os.getenv("CAREER_WATCHDOG_PORT", "8765")))

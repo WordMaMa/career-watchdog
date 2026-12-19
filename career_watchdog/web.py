@@ -4,7 +4,7 @@ import os
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
@@ -34,6 +34,10 @@ class EditProfile(Input):
     profile: Profile
     activate: bool = Field(default=False, strict=True)
     accounts: list[str] | None = None
+
+
+class RemoveJobs(Input):
+    ids: list[Annotated[int, Field(strict=True, gt=0)]] = Field(min_length=1, max_length=5000)
 
 
 class SiteChange(Input):
@@ -186,12 +190,12 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
 
     @app.get("/api/models")
     def models() -> dict:
-        return {"models": service.settings.models}
+        return {"models": [m.model_dump() for m in service.settings.models]}
 
     @app.put("/api/models")
     def update_models(config: ModelList) -> dict:
         service.update_models(config)
-        return {"models": service.settings.models}
+        return {"models": [m.model_dump() for m in service.settings.models]}
 
     @app.post("/api/settings/reload")
     def reload_settings() -> dict:
@@ -244,6 +248,10 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
             "sites": store.sites(),
             "tasks": service.recent_tasks(),
         }
+
+    @app.post("/api/scopes/{scope}/jobs/delete")
+    def remove_jobs(scope: int, data: RemoveJobs) -> dict:
+        return {"deleted": store.remove_jobs(scope, data.ids)}
 
     @app.get("/api/scopes/{scope}/jobs")
     def scoped_jobs(
@@ -348,7 +356,8 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
 
     @app.post("/api/wechat/accounts", status_code=201)
     def add_account(data: AccountName) -> dict:
-        return {"id": service.channel.add(data.label)}
+        account_id = service.channel.add(data.label)
+        return start_binding(account_id)
 
     @app.patch("/api/wechat/accounts/{account_id}")
     def change_account(account_id: str, data: AccountChange) -> dict:
@@ -360,28 +369,31 @@ def create_app(root: Path = ROOT, background: bool = True) -> FastAPI:
         service.channel.remove(account_id)
         return {"ok": True}
 
-    @app.post("/api/wechat/accounts/{account_id}/bind", status_code=202)
-    def bind(account_id: str) -> dict:
-        service.channel.get(account_id)
+    def start_binding(account_id: str) -> dict:
         return {
+            "id": account_id,
             "task_id": service.submit(
                 "绑定微信", "wechat:" + account_id, lambda: service.channel.bind(account_id)
-            )
+            ),
         }
+
+    @app.post("/api/wechat/accounts/{account_id}/bind", status_code=202)
+    def bind(account_id: str) -> dict:
+        service.channel.rebind(account_id)
+        return start_binding(account_id)
+
+    @app.get("/api/wechat/accounts/{account_id}/binding")
+    def binding(account_id: str) -> dict:
+        return service.channel.binding(account_id).status()
 
     @app.post("/api/wechat/accounts/{account_id}/cancel")
     def cancel_binding(account_id: str) -> dict:
-        service.channel.get(account_id).cancel()
+        service.channel.binding(account_id).cancel()
         return {"ok": True}
 
     @app.post("/api/wechat/accounts/{account_id}/verify")
     def code(account_id: str, code: Code) -> dict:
-        service.channel.get(account_id).verify(code.code)
-        return {"ok": True}
-
-    @app.post("/api/wechat/accounts/{account_id}/confirm")
-    def confirm(account_id: str) -> dict:
-        service.channel.get(account_id).confirm()
+        service.channel.binding(account_id).verify(code.code)
         return {"ok": True}
 
     @app.post("/api/wechat/accounts/{account_id}/test")

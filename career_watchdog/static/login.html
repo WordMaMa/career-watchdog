@@ -1,21 +1,29 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>登录</title>
-    <link rel="stylesheet" href="/static/style.css">
-    <script defer src="/static/login.js"></script>
-  </head>
-  <body class="login-page">
-    <form id="login" method="post" class="card stack">
-      <h1>登录</h1>
-      <p id="setup" hidden>首次使用，请设置账号和密码。以后用这组凭据登录。</p>
-      <label>账号<input id="username" required maxlength="80" autocomplete="username" autofocus></label>
-      <label>密码<input id="password" type="password" required minlength="8" maxlength="256" autocomplete="current-password"></label>
-      <label id="repeat" hidden>确认密码<input id="confirm" type="password" autocomplete="new-password" maxlength="256"></label>
-      <div role="alert" class="danger" hidden></div>
-      <button type="submit" class="primary" disabled>登录</button>
-    </form>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>登录</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/login.js"></script>
+</head>
+<body class="login-page">
+  <form id="login" method="post">
+    <svg class="lock" viewBox="0 0 64 64" width="68" height="68" fill="none" stroke="currentColor" stroke-width="3.5">
+      <path d="M19 27V17a13 13 0 0 1 26 0v10"/>
+      <rect x="11" y="25" width="42" height="34" rx="9" fill="currentColor"/>
+      <path d="M32 40v7" stroke="white" stroke-linecap="round"/>
+      <circle cx="32" cy="39" r="3" fill="white" stroke="none"/>
+    </svg>
+    <h1>登录</h1>
+    <p id="setup" hidden>首次使用，请创建登录凭据。</p>
+    <div class="login-fields">
+      <label><span>账号</span><input id="username" placeholder="输入账号" required maxlength="80" autocomplete="username" autofocus></label>
+      <label><span>密码</span><input id="password" placeholder="输入密码" type="password" required minlength="8" maxlength="256" autocomplete="current-password"></label>
+      <label id="repeat" hidden><span>确认密码</span><input id="confirm" placeholder="再输入一次" type="password" autocomplete="new-password" maxlength="256"></label>
+    </div>
+    <div role="alert" class="danger" hidden></div>
+    <button type="submit" class="primary" disabled>登录</button>
+  </form>
+</body>
 </html>

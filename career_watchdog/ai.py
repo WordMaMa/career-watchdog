@@ -1,7 +1,6 @@
 """按授权用途请求结构化模型输出。"""
 
 import json
-import os
 import re
 
 import httpx
@@ -88,9 +87,7 @@ def probe(config: ModelConfig) -> None:
 
 def _complete(config: ModelConfig, instruction: str, payload: dict) -> dict:
     headers = {}
-    key = os.environ.get(config.api_key_env) if config.api_key_env else None
-    if config.api_key_env and not key:
-        raise ValueError("未配置该模型的密钥")
+    key = config.api_key
     if key:
         headers["Authorization"] = f"Bearer {key}"
     body = {

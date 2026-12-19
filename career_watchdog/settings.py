@@ -3,12 +3,15 @@
 import json
 import logging
 import os
+import re
+import secrets
 import tempfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Literal, Self
 from urllib.parse import urlsplit
 
+from dotenv.parser import parse_stream
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,7 +20,9 @@ LOCAL = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 
 
 class Input(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, str_max_length=50000)
+    model_config = ConfigDict(
+        hide_input_in_errors=True, extra="forbid", str_strip_whitespace=True, str_max_length=50000
+    )
 
 
 class Profile(Input):
@@ -31,9 +36,10 @@ class ModelConfig(Input):
     enabled: bool = False
     base_url: str = "http://127.0.0.1:11434/v1"
     name: str = Field(min_length=1, max_length=128)
-    api_key_env: str = Field(
-        default="", max_length=128, pattern=r"^(?:CAREER_WATCHDOG_(?:[A-Z0-9_]+_)?API_KEY)?$"
+    api_key: str | None = Field(
+        default=None, exclude=True, repr=False, max_length=4096, pattern=r"^[!-~]*$"
     )
+    key_ref: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
     timeout_seconds: int = Field(default=45, ge=3, le=180)
     purposes: list[Purpose] = Field(default_factory=lambda: ["discovery"])
 
@@ -43,6 +49,8 @@ class ModelConfig(Input):
 
     @model_validator(mode="after")
     def validate_target(self) -> Self:
+        if self.api_key is not None:
+            self.key_ref = (self.key_ref or secrets.token_hex(16)) if self.api_key else ""
         u = urlsplit(self.base_url)
         if (
             not u.hostname
@@ -68,7 +76,7 @@ class ModelList(Input):
     @model_validator(mode="after")
     def validate_models(self) -> Self:
         """同一接口的同一个模型与密钥组合只需要登记一次。"""
-        keys = [(m.base_url.rstrip("/"), m.name, m.api_key_env) for m in self.models]
+        keys = [(m.base_url.rstrip("/"), m.name, m.api_key or m.key_ref) for m in self.models]
         if len(set(keys)) != len(keys):
             raise ValueError("请移除重复的模型配置")
         return self
@@ -80,6 +88,32 @@ class Settings(ModelList):
     site_budget_minutes: int = Field(default=50, ge=1, le=1440)
     digest_max_jobs: int = Field(default=5, ge=1, le=20)
     text_budget_chars: int = Field(default=1200, ge=400, le=4000)
+
+    def local_data(self) -> dict:
+        """只在本机文件写入密钥，接口的常规序列化始终省略密钥。"""
+        data = self.model_dump()
+        for row, model in zip(data["models"], self.models, strict=True):
+            if model.api_key:
+                row["api_key"] = model.api_key
+        return data
+
+    def resolve_keys(self, current: Self) -> Self:
+        """通过随机引用保留未修改的密钥，禁止切换地址时带走旧凭据。"""
+        saved = {m.key_ref: m for m in current.models if m.key_ref}
+        resolved = []
+        for entry in self.models:
+            if entry.api_key is not None:
+                entry = entry.model_copy(
+                    update={"key_ref": secrets.token_hex(16) if entry.api_key else ""}
+                )
+            elif entry.key_ref:
+                old = saved.get(entry.key_ref)
+                if not old or old.base_url.rstrip("/") != entry.base_url.rstrip("/"):
+                    raise ValueError("接口地址或密钥已变更，请重新填写密钥")
+                entry = entry.model_copy(update={"api_key": old.api_key})
+            resolved.append(entry)
+        ModelList(models=resolved)
+        return self.model_copy(update={"models": resolved})
 
 
 def save_json(path: Path, data: dict) -> None:
@@ -114,9 +148,57 @@ def settings_at(root: Path) -> Settings:
     # 仅允许原画像用途迁移到岗位探索，原来只做摘要的接口不能自动接收宣言。
     if isinstance(data.get("models"), list):
         data["models"] = [_upgrade_model(m) for m in data["models"]]
+    return _migrate_keys(root, data, data != original)
+
+
+def _migrate_keys(root: Path, data: dict, changed: bool) -> Settings:
+    """旧版首次启动只导入配置指向的密钥，回读验证后移除对应的环境项。"""
+    path = root / "config/local.json"
+    env = root / ".env"
+    models = data.get("models", [])
+    if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
+        return Settings.model_validate(data)
+    fields = [m.get("api_key_env", "") for m in models]
+    if not all(
+        isinstance(k, str)
+        and (not k or re.fullmatch(r"CAREER_WATCHDOG_(?:[A-Z0-9_]+_)?API_KEY", k))
+        for k in fields
+    ):
+        raise ValueError("旧密钥变量名无效")
+    bindings = []
+    if any(fields) and env.exists():
+        with env.open(encoding="utf-8-sig", newline="") as stream:
+            bindings = list(parse_stream(stream))
+    values = {b.key: b.value for b in bindings}
+    migrated = set()
+    for m in models:
+        if "api_key_env" not in m:
+            continue
+        changed = True
+        name = m.pop("api_key_env")
+        if not name:
+            continue
+        value = values.get(name)
+        if value:
+            if m.get("api_key") and m["api_key"] != value:
+                raise ValueError("旧密钥与本地配置冲突，请核对")
+            m["api_key"] = value
+            migrated.add(name)
+        elif not m.get("api_key"):
+            m["enabled"] = False
     settings = Settings.model_validate(data)
-    if data != original:
-        save_json(path, settings.model_dump())
+    if changed or any(m.get("api_key") and not m.get("key_ref") for m in models):
+        saved = settings.local_data()
+        save_json(path, saved)
+        if json.loads(path.read_bytes()) != saved:
+            raise ValueError("模型配置回读校验失败，原文件保留")
+    if migrated:
+        remaining = "".join(b.original.string for b in bindings if b.key not in migrated)
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=root, delete=False, encoding="utf8", newline=""
+        ) as tmp:
+            tmp.write(remaining)
+        os.replace(tmp.name, env)
     return settings
 
 

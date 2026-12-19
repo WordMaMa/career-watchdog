@@ -50,9 +50,11 @@ class Store:
     def _initialize(self, db: sqlite3.Connection) -> None:
         """升级前保留本机快照，旧画像只迁移名称，不将原内容发送给模型。"""
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 4:
+        if version > 5:
             raise ValueError("数据库版本较新，请升级应用")
         schema = SCHEMA.read_text(encoding="utf8")
+        if 0 < version < 5:
+            schema += "\nUPDATE scopes SET job_limit=10 WHERE job_limit=50;\n"
         before = after = ""
         if 0 < version < 4:
             backup = self.path.with_name(f"jobs-before-v4-{new_id()}.sqlite3")
@@ -71,7 +73,7 @@ class Store:
                 DROP TABLE original_items;"""
         if version in (1, 2):
             before += """DROP INDEX IF EXISTS active_profile;
-                ALTER TABLE scopes ADD COLUMN job_limit INTEGER NOT NULL DEFAULT 50 CHECK(job_limit BETWEEN 1 AND 500);
+                ALTER TABLE scopes ADD COLUMN job_limit INTEGER NOT NULL DEFAULT 10 CHECK(job_limit BETWEEN 1 AND 500);
                 ALTER TABLE runs ADD COLUMN collected INTEGER DEFAULT 0;
                 ALTER TABLE runs ADD COLUMN limited INTEGER DEFAULT 0;
                 ALTER TABLE runs ADD COLUMN manual INTEGER DEFAULT 0;"""
@@ -150,7 +152,8 @@ class Store:
                     return
                 raise ValueError("该网站已登记或已屏蔽")
             db.execute(
-                "INSERT OR IGNORE INTO scopes(site_key,url,label) VALUES(?,?,?)", (key, url, label)
+                "INSERT OR IGNORE INTO scopes(site_key,url,label,job_limit) VALUES(?,?,?,10)",
+                (key, url, label),
             )
             if rules:
                 db.execute(
@@ -169,7 +172,10 @@ class Store:
             r.started,r.finished,r.added,r.collected,r.limited,r.id AS run_id,(SELECT count(*) FROM sightings WHERE scope=c.id AND missed<2) AS count
             FROM sites s JOIN scopes c USING(site_key)
             LEFT JOIN adapter_versions v ON v.site_key=s.site_key AND v.active
-            LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE scope=c.id) ORDER BY c.id""")
+            LEFT JOIN runs r ON r.id=(SELECT max(id) FROM runs WHERE scope=c.id)
+            LEFT JOIN runs inc ON inc.id=(SELECT id FROM runs WHERE scope=c.id AND status='complete'
+                AND added>0 ORDER BY batch_id DESC,id DESC LIMIT 1)
+            ORDER BY inc.batch_id DESC,inc.added DESC,inc.finished DESC,c.id""")
         for row in rows:
             row["rules"] = json.loads(row["rules"] or "{}")
         return rows
@@ -248,6 +254,45 @@ class Store:
                         [(new, r[0], mid) for r in rest],
                     )
         db.execute("UPDATE jobs SET stage='suppressed' WHERE id IN (SELECT id FROM affected)")
+
+    def removed(self, scope: int) -> set[str]:
+        """下轮同步不重复导入用户已移除的岗位。"""
+        return {
+            r["external_id"]
+            for r in self.read("SELECT external_id FROM removed_jobs WHERE scope=?", (scope,))
+        }
+
+    def remove_jobs(self, scope: int, ids: list[int]) -> int:
+        """在同一事务内核实来源并批量移除，保留其他来源的引用和历史回执。"""
+        selected = set(ids)
+        if not selected:
+            raise ValueError("请选择要删除的岗位")
+        with self.open(True) as db:
+            rows = db.execute(
+                """SELECT j.id,j.external_id FROM jobs j JOIN sightings x ON x.job_id=j.id
+                WHERE x.scope=? AND x.missed<2 AND j.id IN (SELECT value FROM json_each(?))""",
+                (scope, dump(list(selected))),
+            ).fetchall()
+            if len(rows) != len(selected):
+                raise ValueError("部分岗位已变更或不属于该来源，请刷新重试")
+            db.executemany(
+                "INSERT INTO removed_jobs(scope,external_id) VALUES(?,?)",
+                [(scope, r["external_id"]) for r in rows],
+            )
+            db.executemany(
+                "DELETE FROM sightings WHERE scope=? AND job_id=?", [(scope, j) for j in selected]
+            )
+            orphaned = [
+                j
+                for j in selected
+                if not db.execute("SELECT 1 FROM sightings WHERE job_id=?", (j,)).fetchone()
+            ]
+            if orphaned:
+                self._cancel(db, orphaned)
+                db.execute("DELETE FROM job_profiles WHERE job_id IN (SELECT id FROM affected)")
+                db.execute("DELETE FROM job_versions WHERE job_id IN (SELECT id FROM affected)")
+                db.execute("UPDATE jobs SET stage='deleted' WHERE id IN (SELECT id FROM affected)")
+        return len(selected)
 
     def profiles(self) -> list[dict]:
         """每个画像只有一个当前对象，绑定和生效状态单独管理。"""
@@ -400,19 +445,34 @@ class Store:
                     (run,),
                 )
             }
+            removed = {
+                r[0]
+                for r in db.execute(
+                    "SELECT external_id FROM removed_jobs WHERE scope=?", (site["id"],)
+                )
+            }
+            jobs = [j for j in jobs if j["external_id"] not in removed]
             added = 0
             for job in jobs:
                 key = (site["site_key"], job["external_id"])
                 old = db.execute(
-                    """SELECT j.id,j.revision,v.digest,v.payload FROM jobs j JOIN job_versions v
+                    """SELECT j.id,j.revision,v.digest,v.payload FROM jobs j LEFT JOIN job_versions v
                     ON j.id=v.job_id AND j.revision=v.revision WHERE j.site_key=? AND j.external_id=?""",
                     key,
                 ).fetchone()
                 if old:
                     jid = old["id"]
                     db.execute("UPDATE jobs SET last_seen=? WHERE id=?", (stamp, jid))
-                    previous = json.loads(old["payload"])
-                    if previous["detail_state"] == "complete" and job["detail_state"] != "complete":
+                    if old["payload"] is None:
+                        db.execute(
+                            "UPDATE jobs SET stage='baseline',first_seen=?,first_run=? WHERE id=?",
+                            (stamp, run, jid),
+                        )
+                    previous = json.loads(old["payload"] or "{}")
+                    if (
+                        previous.get("detail_state") == "complete"
+                        and job["detail_state"] != "complete"
+                    ):
                         job = {
                             **previous,
                             **{
@@ -452,6 +512,8 @@ class Store:
             if associations is not None:
                 # 已确认编号的旧岗位即使本次无关，也需清除过期关联，保留原岗位记录。
                 for identity, links in associations.items():
+                    if identity in removed:
+                        continue
                     existing = db.execute(
                         "SELECT id FROM jobs WHERE site_key=? AND external_id=?",
                         (site["site_key"], identity),
@@ -523,7 +585,8 @@ class Store:
     def known(self, site_key: str, external_id: str) -> bool:
         return bool(
             self.read(
-                "SELECT 1 FROM jobs WHERE site_key=? AND external_id=?", (site_key, external_id)
+                "SELECT 1 FROM jobs WHERE site_key=? AND external_id=? AND stage!='deleted'",
+                (site_key, external_id),
             )
         )
 
@@ -556,10 +619,9 @@ class Store:
             AND (:scope=0 OR EXISTS(SELECT 1 FROM sightings WHERE scope=:scope AND job_id=j.id AND missed<2))
             AND (:pid='' OR EXISTS(SELECT 1 FROM job_profiles WHERE profile_id=:pid AND job_id=j.id))
             AND (json_extract(v.payload,'$.title') LIKE :q OR json_extract(v.payload,'$.locations') LIKE :q)
-            ORDER BY CASE WHEN :scope THEN (SELECT max(relevance) FROM job_profiles
-                WHERE job_id=j.id AND (:pid='' OR profile_id=:pid)) END DESC,
-                CASE WHEN :scope THEN coalesce(json_extract(v.payload,'$.published_at'),
-                json_extract(v.payload,'$.updated_at')) END DESC, j.id DESC LIMIT :n OFFSET :start""",
+            ORDER BY j.first_seen DESC,j.first_run DESC,
+                coalesce(json_extract(v.payload,'$.published_at'),json_extract(v.payload,'$.updated_at')) DESC,
+                j.id DESC LIMIT :n OFFSET :start""",
             dict(
                 blocked=blocked,
                 key=key,
@@ -698,7 +760,7 @@ class Store:
 
     def stats(self) -> dict:
         """仅统计可见范围及当前仍可处理的通知。"""
-        return self.read("""SELECT (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked) AS jobs,
-         (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked AND stage!='baseline' AND datetime(first_seen)>=datetime('now','-24 hours')) AS recent,
+        return self.read("""SELECT (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked AND stage!='deleted') AS jobs,
+         (SELECT count(*) FROM jobs JOIN sites USING(site_key) WHERE NOT blocked AND stage!='deleted' AND stage!='baseline' AND datetime(first_seen)>=datetime('now','-24 hours')) AS recent,
          (SELECT count(*) FROM messages m JOIN eligible_messages e ON e.id=m.id
           WHERE m.status NOT IN ('cancelled','accepted')) AS pending""")[0]

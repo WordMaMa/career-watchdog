@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS scopes(
     url TEXT UNIQUE NOT NULL, label TEXT NOT NULL, enabled INTEGER DEFAULT 0,
     baseline INTEGER DEFAULT 0, cursor INTEGER DEFAULT 1, cycle INTEGER DEFAULT 1,
     last_full TEXT, paused_reason TEXT,
-    job_limit INTEGER NOT NULL DEFAULT 50 CHECK(job_limit BETWEEN 1 AND 500)
+    job_limit INTEGER NOT NULL DEFAULT 10 CHECK(job_limit BETWEEN 1 AND 500)
 );
 CREATE TABLE IF NOT EXISTS adapter_versions(
     site_key TEXT REFERENCES sites, version INTEGER, state TEXT NOT NULL,
@@ -85,4 +85,9 @@ CREATE VIEW IF NOT EXISTS eligible_messages AS
         LEFT JOIN job_profiles x ON x.job_id=j.id AND x.profile_id=m.profile_id
         WHERE i.message_id=m.id AND (s.blocked OR j.stage='suppressed' OR x.profile_id IS NULL)
     );
-PRAGMA user_version=4;
+CREATE TABLE IF NOT EXISTS removed_jobs(
+    scope INTEGER NOT NULL REFERENCES scopes ON DELETE CASCADE,
+    external_id TEXT NOT NULL, PRIMARY KEY(scope,external_id)
+);
+CREATE INDEX IF NOT EXISTS incremental_runs ON runs(scope,batch_id DESC) WHERE status='complete' AND added>0;
+PRAGMA user_version=5;

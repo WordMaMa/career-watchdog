@@ -11,10 +11,7 @@ from career_watchdog.settings import ModelConfig, settings_at
 
 
 def test_keys_and_fallback(monkeypatch):
-    first = "CAREER_WATCHDOG_API_KEY"
-    second = "CAREER_WATCHDOG_BACKUP_API_KEY"
-    for key in (first, second):
-        monkeypatch.setenv(key, secrets.token_urlsafe(20))
+    first, second = secrets.token_urlsafe(20), secrets.token_urlsafe(20)
     calls = []
 
     def reply(url, **options):
@@ -31,8 +28,8 @@ def test_keys_and_fallback(monkeypatch):
     models = [
         ModelConfig(name="停用"),
         ModelConfig(name="其他用途", enabled=True, purposes=["adapter"]),
-        ModelConfig(name="首选", enabled=True, api_key_env=first),
-        ModelConfig(name="备选", enabled=True, api_key_env=second),
+        ModelConfig(name="首选", enabled=True, api_key=first),
+        ModelConfig(name="备选", enabled=True, api_key=second),
         ModelConfig(name="未访问", enabled=True),
     ]
     assert ai.ask(models, "discovery", "", {})["links"] == []
@@ -82,9 +79,14 @@ def test_local_migration(tmp_path):
         ),
         encoding="utf8",
     )
+    key = secrets.token_urlsafe(24)
+    env = tmp_path / ".env"
+    env.write_text(f"CAREER_WATCHDOG_API_KEY={key}\nCAREER_WATCHDOG_PORT=8000\n", encoding="utf8")
     config = settings_at(tmp_path)
     assert config.interval_minutes == 30
-    assert config.models[0].api_key_env == "CAREER_WATCHDOG_API_KEY"
+    assert json.loads(path.read_bytes())["models"][0]["api_key"] == key
+    assert key not in config.model_dump_json()
+    assert env.read_text() == "CAREER_WATCHDOG_PORT=8000\n"
     assert config.models[0].purposes == ["discovery", "adapter"]
     assert settings_at(tmp_path) == config
 

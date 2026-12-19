@@ -10,6 +10,7 @@ from pathlib import Path
 from . import ai
 from .accounts import Accounts
 from .builder import Builder
+from .channel import BindingCancelled
 from .delivery import queue
 from .selection import select_jobs
 from .settings import ModelList, Settings, save_json, settings_at
@@ -63,7 +64,8 @@ class Service:
         """原子更新配置，修改模型时清除旧探测结果。"""
         with self.lock:
             if persist:
-                save_json(self.root / "config/local.json", settings.model_dump())
+                settings = settings.resolve_keys(self.settings)
+                save_json(self.root / "config/local.json", settings.local_data())
             if settings.models != self.settings.models:
                 self.probes.clear()
             self.settings = settings
@@ -175,7 +177,7 @@ class Service:
                 result = action()
                 outcome = dict(status="complete", message="已完成", result=result)
                 LOG.info("任务完成，任务编号 %s", task_id)
-            except Cancelled:
+            except (Cancelled, BindingCancelled):
                 outcome = dict(status="cancelled", message="已终止")
             except Exception as exc:
                 outcome = dict(status="failed", message=error_message(exc))
@@ -288,6 +290,7 @@ class Service:
                     progress,
                     lambda identity: self.store.known(site["site_key"], identity),
                     self.store.linked_titles(site["site_key"]) if targets else set(),
+                    self.store.removed(site["id"]),
                 )
             with self.lock:
                 checkpoint()

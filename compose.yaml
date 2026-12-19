@@ -7,8 +7,6 @@ services:
     shm_size: 512mb
     ports:
       - "127.0.0.1:${CAREER_WATCHDOG_PORT:-8765}:8765"
-    env_file:
-      - .env
     environment:
       HOME: /tmp
       CAREER_WATCHDOG_PUBLIC_HOST: "${CAREER_WATCHDOG_PUBLIC_HOST:-}"

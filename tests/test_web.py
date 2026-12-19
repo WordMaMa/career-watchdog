@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from career_watchdog import ai, builder
+from career_watchdog.channel import WeChat
 from career_watchdog.settings import ModelConfig
 from career_watchdog.sources import Rules
 from career_watchdog.web import create_app
@@ -61,10 +62,19 @@ def test_minimal_profile_and_binding(client):
         {"name": "研发", "statement": "后端", "roles": ["设计"]},
     ):
         assert client.post("/api/profiles", json={"profile": invalid}).status_code == 422
-    ids = [
-        client.post("/api/wechat/accounts", json={"label": name}).json()["id"]
-        for name in ["甲", "乙"]
-    ]
+
+    service = client.app.state.service
+    ids = ["first", "second"]
+    for aid in ids:
+        channel = WeChat(service.channel.folder / f"{aid}.json", aid, False)
+        channel.account = {
+            "confirmed": True,
+            "context": "test",
+            "user": aid,
+            "token": secrets.token_urlsafe(24),
+        }
+        service.channel.channels[aid] = channel
+        service.store.save_account(aid, aid, False)
     request = {"profile": {"name": "研发", "statement": "后端"}, "activate": True, "accounts": ids}
     ref = client.post("/api/profiles", json=request).json()
     assert client.post("/api/profiles", json=request).status_code == 400
@@ -183,11 +193,11 @@ def test_probe(client, monkeypatch):
 def test_limits_and_activation(client):
     state = client.get("/api/status").json()
     client.headers["x-career-watchdog-token"] = state["token"]
-    assert all(s["job_limit"] == 50 for s in state["sites"])
+    assert all(s["job_limit"] == 10 for s in state["sites"])
     for value in [0, -1, 501, 1.5, True]:
         assert client.patch("/api/scopes/1", json={"job_limit": value}).status_code == 422
     assert client.patch("/api/scopes/1", json={"job_limit": 8}).json()["job_limit"] == 8
-    assert client.get("/api/sites").json()[1]["job_limit"] == 50
+    assert client.get("/api/sites").json()[1]["job_limit"] == 10
     a, b = [
         client.post(
             "/api/profiles", json={"profile": {"name": name, "statement": name}, "activate": True}
@@ -238,3 +248,24 @@ def test_model_list(client, monkeypatch, tmp_path):
     assert len(client.get("/api/models").json()["models"]) == 2
     config.write_text(json.dumps({"models": [one]}), encoding="utf8")
     assert client.post("/api/settings/reload").is_success
+
+
+def test_model_keys_are_write_only(client, tmp_path):
+    client.headers["x-career-watchdog-token"] = client.get("/api/status").json()["token"]
+    key = secrets.token_urlsafe(24)
+    config = tmp_path / "config/local.json"
+    a = {"name": "主", "base_url": "https://a.example.org/v1", "api_key": key}
+    result = client.put("/api/models", json={"models": [a, {"name": "备"}]})
+    assert result.is_success and key not in result.text
+    assert key not in client.get("/api/status").text
+    models = client.get("/api/models").json()["models"]
+    assert "api_key" not in models[0] and models[0]["key_ref"]
+    assert client.put("/api/models", json={"models": models[::-1]}).is_success
+    state = client.get("/api/status").json()["settings"]
+    assert client.put("/api/settings", json=state).is_success
+    assert json.loads(config.read_bytes())["models"][1]["api_key"] == key
+    assert not client.put(
+        "/api/models", json={"models": [dict(models[0], base_url="https://other.example.org")]}
+    ).is_success
+    assert client.put("/api/models", json={"models": [dict(models[0], api_key="")]}).is_success
+    assert key not in config.read_text(encoding="utf8")

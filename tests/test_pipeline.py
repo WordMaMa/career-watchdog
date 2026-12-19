@@ -1,4 +1,5 @@
 import json
+import sqlite3
 
 import pytest
 
@@ -63,6 +64,7 @@ def test_silent_baseline_and_durable_dedupe(service, tmp_path):
     service.process()
     assert st.stats()["jobs"] == 3
     assert st.stats()["pending"] == 0
+    st.toggle(1, None, None, 20)
     insert(st, 1, list(range(1, 15)))
     service.process()
     rows = st.read("SELECT * FROM messages ORDER BY id")
@@ -215,6 +217,7 @@ def test_disappearance_requires_two_complete_cycles(service):
 
 def test_many_profiles_and_paging(service):
     st = service.store
+    st.toggle(1, None, None, 30)
     ids = [profile(st, name) for name in ("后端", "设计", "研发", "平台")]
     links = {str(i): {ids[0]: i, ids[1]: 60, ids[2]: 90, ids[3]: 50} for i in range(1, 26)}
     insert(st, 1, range(1, 26), links=links)
@@ -226,13 +229,11 @@ def test_many_profiles_and_paging(service):
     assert not st.scoped_jobs(2, "", ids[1], 0, 5, False)["total"]
     insert(st, 1, [15], links={"15": {ids[1]: 98}})
     assert st.scoped_jobs(1, "", ids[0], 0, 20, False)["total"] == 24
-    assert st.scoped_jobs(1, "", ids[1], 0, 20, False)["jobs"][0]["external_id"] == "15"
+    assert st.scoped_jobs(1, "", ids[1], 0, 20, False)["jobs"][0]["external_id"] == "25"
     assert st.read("PRAGMA foreign_key_check") == []
 
 
 def test_upgrade_backup_and_reopen(tmp_path):
-    import sqlite3
-
     path = tmp_path / "data/jobs.sqlite3"
     path.parent.mkdir()
     with sqlite3.connect(path) as db:
@@ -286,3 +287,57 @@ def test_change_activation_before_save_does_not_drop_links(service):
     st.activate([pid])
     service.process()
     assert st.claim("wx", True) is None
+
+
+def test_increment_order_and_stability(service):
+    st = service.store
+    for scope in [1, 2, 3]:
+        insert(st, scope, [1])
+    batch = st.batch()
+    insert(st, 3, [2, 3], batch)
+    insert(st, 2, [2], batch)
+    assert [s["id"] for s in st.sites()] == [3, 2, 1]
+    insert(st, 3, [1, 2])
+    insert(st, 1, [1])
+    assert [s["id"] for s in st.sites()] == [3, 2, 1]
+    insert(st, 1, [2])
+    assert [s["id"] for s in st.sites()] == [1, 3, 2]
+
+
+def test_remove_scoped_jobs(service):
+    st = service.store
+    st.save_account("wx", "接收", True)
+    pid = profile(st, "产品", ["wx"])
+    insert(st, 1, [1])
+    insert(st, 1, [2], links={"2": {pid: 100}})
+    insert(st, 1, [1, 3], links={"3": {pid: 1}})
+    insert(st, 2, [4])
+    assert st.scoped_jobs(1, "", pid, 0, 10, False)["jobs"][0]["external_id"] == "3"
+    service.process()
+    with pytest.raises(ValueError):
+        st.remove_jobs(1, [2, 4])
+    assert st.scope(1)["count"] == 3
+    assert st.remove_jobs(1, [2, 1]) == 2
+    assert st.stats()["jobs"] == 2
+    assert st.scope(1)["count"] == 1
+    row = st.claim("wx", True)
+    assert "/jobs/3" in row["body"] and "/jobs/2" not in row["body"]
+    insert(st, 1, [1, 2, 3, 5])
+    assert st.scope(1)["count"] == 2
+    assert st.read("PRAGMA foreign_key_check") == []
+
+
+def test_upgrade_limits_once(service):
+    st = service.store
+    assert all(site["job_limit"] == 10 for site in st.sites())
+    st.toggle(1, None, None, 50)
+    st.toggle(2, None, None, 13)
+    with st.open(True) as db:
+        db.execute("DROP TABLE removed_jobs")
+        db.execute("PRAGMA user_version=4")
+    upgraded = Store(service.root)
+    assert upgraded.scope(1)["job_limit"] == 10
+    assert upgraded.scope(2)["job_limit"] == 13
+    assert not upgraded.removed(1)
+    upgraded.toggle(1, None, None, 50)
+    assert Store(service.root).scope(1)["job_limit"] == 50
